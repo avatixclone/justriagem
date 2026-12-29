@@ -50,6 +50,10 @@ export interface LawyerProfile {
   role: 'Titular' | 'Associado(a)' | 'SuperAdmin';
   twoFactorEnabled: boolean;
   active: boolean;
+  authProvider?: 'google' | 'password' | 'demo';
+  googleUid?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface ClientConsent {
@@ -60,6 +64,37 @@ export interface ClientConsent {
   recordedBy: string;
   termVersion: string;
   termDate: string;
+}
+
+export interface ConsentRecord {
+  id: string;
+  officeId: string;
+  caseId: string;
+  clientName: string;
+  granted: boolean;
+  grantedAt: string;
+  channel: 'Presencial' | 'WhatsApp' | 'Formulário Web' | 'Telefone';
+  purposeSummary: string;
+  recordedBy: string;
+  termVersion: string;
+  termDate: string;
+}
+
+export interface BackupExportSummary {
+  id: string;
+  createdAt: string;
+  triggeredBy: string;
+  counts: {
+    offices: number;
+    users: number;
+    cases: number;
+    deadlines: number;
+    feeProposals: number;
+    accessLogs: number;
+    payments: number;
+    consentRecords: number;
+    adminLogs: number;
+  };
 }
 
 export interface IntakeFact {

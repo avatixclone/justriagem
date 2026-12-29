@@ -34,6 +34,7 @@ import { CaseDetailWorkspace } from './components/CaseDetailWorkspace';
 import { DeadlinesView } from './components/DeadlinesView';
 import { FeesView } from './components/FeesView';
 import { SecurityComplianceView } from './components/SecurityComplianceView';
+import { signOutFirebaseClient, testConnection } from './lib/firebaseClient';
 
 type ActiveTab = 'triagem' | 'prazos' | 'honorarios' | 'seguranca';
 
@@ -132,6 +133,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    void testConnection();
+  }, []);
+
+  useEffect(() => {
     if (session?.token && !session.isAdmin) {
       fetchWorkspace(session.token);
     }
@@ -176,6 +181,7 @@ export default function App() {
         headers: { Authorization: `Bearer ${session.token}` },
       }).catch(() => {});
     }
+    await signOutFirebaseClient();
     setSession(null);
     setOffice(null);
     setUser(null);

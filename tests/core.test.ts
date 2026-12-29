@@ -1,35 +1,37 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import test from 'node:test';
 import {
+  ADMIN_EMAIL,
   activateOfficeFromOrderIdempotent,
   addTeamMemberToOffice,
   adminSetOfficeStatus,
   appendAccessLog,
-  authenticateByEmailAndPassword,
-  claimAdminBootstrap,
-  completeOfficeRegistrationWithTotp,
+  authenticateByEmailAndPasswordDirect,
+  authenticateWithGoogle,
+  COLLECTIONS,
   confirmPasswordReset,
   countCasesByOffice,
   createDirectDemoSession,
   deleteCaseForOffice,
+  exportEncryptedBackupSnapshot,
   getAccessLogsByOffice,
   getAdminOverview,
   getCaseByIdForOffice,
   getCasesByOffice,
+  getConsentRecordsByOffice,
   getDeadlinesByOffice,
   getOfficeById,
-  needsAdminBootstrap,
-  resetDemoDataToDefault,
+  getSessionByToken,
+  listBackupSnapshots,
+  registerOfficeDirect,
   revokeSession,
   saveCaseEncrypted,
   saveDeadline,
   savePurchaseOrder,
-  startOfficeRegistration,
-  verifyTwoFactorChallenge,
+  setStoreAdapter,
+  type StoredLegalCaseDoc,
 } from '../src/server/store.ts';
-import { computeTotpAt } from '../src/server/totp.ts';
+import { createInMemoryDbAdapter } from '../src/server/storeAdapter.ts';
 import {
   LGPD_TERM_CURRENT,
   PRODUCT_PRICE_CENTS,
@@ -39,222 +41,45 @@ import {
 } from '../src/types.ts';
 import { buildPixPayload, buildQrMatrix } from '../src/utils/pix.ts';
 
-function currentTotp(secret: string): string {
-  const step = Math.floor(Date.now() / 1000 / 30);
-  return computeTotpAt(secret, step);
-}
-
-test('cadastro com TOTP 2FA real, login padrão, entrada demo direta sem código e bootstrap Admin', () => {
-  resetDemoDataToDefault();
-
-  // Entrada direta na demonstração sem exibir código 2FA
-  const directDemo = createDirectDemoSession();
-  assert.ok(directDemo);
-  assert.equal(directDemo.session.isDemoMode, true);
-  assert.equal(directDemo.office.id, 'office-silva-rocha');
-
-  // Cadastro gratuito de novo escritório com TOTP real
-  const regStart = startOfficeRegistration({
-    officeName: 'Advocacia Teste TOTP (Fictício)',
-    lawyerName: 'Dra. Marina Costa',
-    oab: 'OAB/SP 123.456',
-    email: 'marina@teste.ficticio.br',
-    ownerDocument: '12345678901',
-    password: 'senhaForte2026',
-    intendedFlow: 'demo',
-  });
-  assert.ok(regStart.registrationId && regStart.totpSecret && regStart.otpauthUri);
-
-  // Código TOTP errado falha
-  const badReg = completeOfficeRegistrationWithTotp(regStart.registrationId, '000000');
-  assert.ok(badReg.error);
-
-  // Código TOTP válido conclui cadastro em modo demo (limite 1 atendimento)
-  const validCode = currentTotp(regStart.totpSecret);
-  const regDone = completeOfficeRegistrationWithTotp(regStart.registrationId, validCode);
-  assert.ok(regDone.session && regDone.office && regDone.lawyer);
-  assert.equal(regDone.office.status, 'demo');
-  assert.equal(regDone.office.demoCaseLimit, 1);
-
-  // Login com senha + TOTP real
-  const badPass = authenticateByEmailAndPassword('marina@teste.ficticio.br', 'errada');
-  assert.ok(badPass.error);
-
-  const loginStep1 = authenticateByEmailAndPassword('marina@teste.ficticio.br', 'senhaForte2026');
-  assert.ok(loginStep1.challengeId);
-  const loginStep2 = verifyTwoFactorChallenge(loginStep1.challengeId, currentTotp(regStart.totpSecret));
-  assert.ok(loginStep2.session);
-  assert.equal(loginStep2.office?.id, regDone.office.id);
-
-  // Admin bootstrap (when no ADMIN_BOOTSTRAP_PASSWORD env was set)
-  if (needsAdminBootstrap()) {
-    const claimed = claimAdminBootstrap('adminSenhaSegura123');
-    assert.ok(claimed && claimed.totpSecret);
-    const adminChallenge = authenticateByEmailAndPassword('comercial@avatix.com.br', 'adminSenhaSegura123');
-    assert.ok(adminChallenge.challengeId && adminChallenge.isAdmin);
-    const adminSession = verifyTwoFactorChallenge(
-      adminChallenge.challengeId,
-      currentTotp(claimed.totpSecret)
-    );
-    assert.equal(adminSession.session?.isAdmin, true);
-  }
-
-  resetDemoDataToDefault();
-});
-
-test('persistência em disco mantém caso criado, revisão e prazo após logout e novo login', () => {
-  resetDemoDataToDefault();
-  const initialCount = getCasesByOffice('office-silva-rocha').length;
-  assert.equal(initialCount, 1);
-
-  const session1 = createDirectDemoSession()!;
-
-  const newCase: LegalCase = {
-    id: 'caso-persistencia-teste',
-    officeId: session1.office.id,
-    clientName: 'Cliente Teste Persistência (Fictício)',
-    clientPhone: '(19) 99999-8888',
-    clientEmail: 'teste@exemplo.ficticio.br',
+function makeCase(params: { id: string; officeId: string; clientName: string; narrative: string }): LegalCase {
+  const now = new Date().toISOString();
+  return {
+    id: params.id,
+    officeId: params.officeId,
+    clientName: params.clientName,
+    clientPhone: '(19) 99999-0000',
+    clientEmail: 'cliente@exemplo.ficticio.br',
     clientDocumentMasked: '***.111.222-**',
     consent: {
       granted: true,
-      grantedAt: new Date().toISOString(),
+      grantedAt: now,
       channel: 'WhatsApp',
       purposeSummary: LGPD_TERM_CURRENT.purposeDefault,
-      recordedBy: session1.lawyer.name,
+      recordedBy: 'Dra. Teste',
       termVersion: LGPD_TERM_CURRENT.version,
       termDate: LGPD_TERM_CURRENT.date,
     },
     inputMode: 'texto',
-    originalNarrative: 'Relato fictício para testar persistência após logout e login.',
+    originalNarrative: params.narrative,
     audioFileName: null,
-    transcriptText: null,
+    transcriptText: params.narrative,
     intakeSheet: {
       area: 'Direito Cível',
       urgencyLevel: 'normal',
-      summary: 'Resumo fictício',
-      facts: [{ id: 'f1', description: 'Fato 1', status: 'confirmado_relato' }],
+      summary: 'Resumo fictício para teste automatizado.',
+      facts: [{ id: `f-${params.id}`, description: 'Fato literal do relato.', status: 'confirmado_relato' }],
       aiSuggestions: [
         {
-          id: 's1',
-          text: 'Verificar comprovante citado (sugestão a confirmar)',
+          id: `s-${params.id}`,
+          text: 'Solicitar comprovante adicional (sugestão a confirmar)',
           category: 'prova_sugerida',
         },
       ],
       urgencyPoints: [],
-      missingInfo: [],
+      missingInfo: [{ id: `m-${params.id}`, label: 'Data exata (a confirmar)', status: 'a_confirmar' }],
       requiredDocuments: [],
       aiModelUsed: 'gemini-helium',
-      generatedAt: new Date().toISOString(),
-    },
-    attachments: [],
-    review: {
-      reviewed: true,
-      reviewedAt: new Date().toISOString(),
-      reviewedBy: session1.lawyer.name,
-      reviewerOab: session1.lawyer.oab,
-      notes: 'Revisado',
-      checklist: {
-        factsChecked: true,
-        uncertaintiesHandled: true,
-        docsChecked: true,
-      },
-    },
-    status: 'revisado',
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-    encryptionTag: 'AES-256-GCM',
-  };
-
-  saveCaseEncrypted(newCase);
-
-  const dl: ConfirmedDeadline = {
-    id: 'prazo-persistencia-teste',
-    caseId: newCase.id,
-    officeId: session1.office.id,
-    title: 'Prazo teste persistência',
-    dueDate: '2027-01-15',
-    deadlineType: 'processual',
-    assignedToId: session1.lawyer.id,
-    assignedToName: session1.lawyer.name,
-    emailNotify: true,
-    sourceNote: 'Conferido',
-    confirmedBy: session1.lawyer.name,
-    confirmedAt: new Date().toISOString(),
-    completed: false,
-    alertsAck: { days7: false, days3: false, days1: false },
-  };
-  saveDeadline(dl);
-
-  // Logout & novo login
-  revokeSession(session1.session.token);
-  const session2 = createDirectDemoSession()!;
-  const casesAfterLogin = getCasesByOffice(session2.office.id);
-  const deadlinesAfterLogin = getDeadlinesByOffice(session2.office.id);
-
-  assert.equal(casesAfterLogin.length, 2);
-  const found = casesAfterLogin.find((c) => c.id === 'caso-persistencia-teste');
-  assert.ok(found);
-  assert.equal(found.review.reviewed, true);
-  assert.equal(found.intakeSheet.aiSuggestions.length, 1);
-  assert.ok(deadlinesAfterLogin.some((d) => d.id === 'prazo-persistencia-teste'));
-
-  const storePath = path.resolve(process.cwd(), 'data', 'justriagem-store.json');
-  assert.equal(fs.existsSync(storePath), true);
-
-  resetDemoDataToDefault();
-});
-
-test('compra R$ 400 ativa escritório de forma idempotente preservando dados da demo e painel Admin só vê metadados', () => {
-  resetDemoDataToDefault();
-
-  const reg = startOfficeRegistration({
-    officeName: 'Escritório Conversão Demo',
-    lawyerName: 'Dr. Paulo Souza',
-    oab: 'OAB/RJ 88.210',
-    email: 'paulo@conversao.ficticio.br',
-    ownerDocument: '99887766554',
-    password: 'senhaConversao2026',
-    intendedFlow: 'demo',
-  });
-  const done = completeOfficeRegistrationWithTotp(
-    reg.registrationId!,
-    currentTotp(reg.totpSecret!)
-  );
-  const demoOffice = done.office!;
-
-  // Cria 1 atendimento na demo
-  const demoCase: LegalCase = {
-    id: 'caso-demo-conversao',
-    officeId: demoOffice.id,
-    clientName: 'Maria Helena (Fictício)',
-    clientPhone: '(21) 99999-1234',
-    clientEmail: 'maria@ficticio.br',
-    clientDocumentMasked: '***.999.000-**',
-    consent: {
-      granted: true,
-      grantedAt: new Date().toISOString(),
-      channel: 'WhatsApp',
-      purposeSummary: LGPD_TERM_CURRENT.purposeDefault,
-      recordedBy: 'Dr. Paulo Souza',
-      termVersion: LGPD_TERM_CURRENT.version,
-      termDate: LGPD_TERM_CURRENT.date,
-    },
-    inputMode: 'texto',
-    originalNarrative: 'Relato sigiloso que o admin nunca pode acessar.',
-    audioFileName: null,
-    transcriptText: null,
-    intakeSheet: {
-      area: 'Direito do Consumidor',
-      urgencyLevel: 'normal',
-      summary: 'Cobrança indevida relatada.',
-      facts: [{ id: 'f-conv-1', description: 'Cliente relatou cobrança após cancelamento.', status: 'confirmado_relato' }],
-      aiSuggestions: [],
-      urgencyPoints: [],
-      missingInfo: [],
-      requiredDocuments: [],
-      aiModelUsed: 'gemini-helium',
-      generatedAt: new Date().toISOString(),
+      generatedAt: now,
     },
     attachments: [],
     review: {
@@ -263,24 +88,130 @@ test('compra R$ 400 ativa escritório de forma idempotente preservando dados da 
       reviewedBy: null,
       reviewerOab: null,
       notes: '',
-      checklist: { factsChecked: false, uncertaintiesHandled: false, docsChecked: false },
+      checklist: {
+        factsChecked: false,
+        uncertaintiesHandled: false,
+        docsChecked: false,
+      },
     },
     status: 'aguardando_revisao',
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
+    createdAt: now,
+    updatedAt: now,
     encryptionTag: 'AES-256-GCM',
   };
-  saveCaseEncrypted(demoCase);
-  assert.equal(countCasesByOffice(demoOffice.id), 1);
+}
 
-  // Registra cobrança Asaas pendente
+test('Google Sign-In sem 2FA: nova conta cria demo (1 atendimento), Admin entra no painel e e-mail não verificado é recusado', async () => {
+  const adapter = createInMemoryDbAdapter();
+  setStoreAdapter(adapter);
+
+  // Recusa conta Google sem e-mail verificado
+  const unverified = await authenticateWithGoogle({
+    email: 'novo@escritorio.com.br',
+    name: 'Dr. Sem Verificação',
+    uid: 'uid-unverified',
+    emailVerified: false,
+  });
+  assert.ok(unverified.error);
+
+  // Nova conta Google cria escritório demo com limite de 1 atendimento e sem 2FA
+  const newGoogle = await authenticateWithGoogle({
+    email: 'dra.marina@adv.com.br',
+    name: 'Dra. Marina Costa',
+    uid: 'uid-marina-1',
+    emailVerified: true,
+    intendedFlow: 'demo',
+  });
+  assert.ok(newGoogle.session && newGoogle.office && newGoogle.lawyer);
+  assert.equal(newGoogle.isNewAccount, true);
+  assert.equal(newGoogle.office.status, 'demo');
+  assert.equal(newGoogle.office.demoCaseLimit, 1);
+  assert.equal(newGoogle.lawyer.twoFactorEnabled, false);
+  assert.equal(newGoogle.lawyer.authProvider, 'google');
+
+  // Sessão persistente recuperada pelo token (armazenada com hash)
+  const fetchedSession = await getSessionByToken(newGoogle.session.token);
+  assert.ok(fetchedSession);
+  assert.equal(fetchedSession.officeId, newGoogle.office.id);
+  const rawSessions = await adapter.queryDocs<Record<string, unknown>>(COLLECTIONS.sessions);
+  assert.equal(rawSessions.length, 1);
+  assert.equal('token' in rawSessions[0], false); // raw token nunca é salvo no banco!
+
+  // Admin comercial@avatix.com.br entra com Google direto no painel Admin
+  const adminLogin = await authenticateWithGoogle({
+    email: ADMIN_EMAIL,
+    name: 'Elizandro AVATIX',
+    uid: 'uid-admin-avatix',
+    emailVerified: true,
+  });
+  assert.ok(adminLogin.session && adminLogin.lawyer);
+  assert.equal(adminLogin.session.isAdmin, true);
+  assert.equal(adminLogin.office, null);
+});
+
+test('persistência Firestore, limite de 1 caso na demo e upgrade Asaas R$ 400 idempotente preservam dados', async () => {
+  const adapter = createInMemoryDbAdapter();
+  setStoreAdapter(adapter);
+
+  const created = await authenticateWithGoogle({
+    email: 'paulo@conversao.com.br',
+    name: 'Dr. Paulo Souza',
+    uid: 'uid-paulo',
+    emailVerified: true,
+  });
+  const demoOffice = created.office!;
+
+  const narrative = 'Relato confidencial do cliente que deve permanecer criptografado em repouso.';
+  const demoCase = makeCase({
+    id: 'caso-demo-1',
+    officeId: demoOffice.id,
+    clientName: 'Maria Helena (Fictício)',
+    narrative,
+  });
+  await saveCaseEncrypted(demoCase, true);
+
+  // Verifica que o relato foi cifrado com AES-256-GCM no banco e consentRecord foi gravado
+  const rawCase = await adapter.getDoc<StoredLegalCaseDoc>(COLLECTIONS.cases, demoCase.id);
+  assert.ok(rawCase);
+  assert.equal('originalNarrative' in rawCase, false);
+  assert.ok(rawCase.encryptedNarrative.cipherText && rawCase.encryptedNarrative.iv && rawCase.encryptedNarrative.tag);
+  const consents = await getConsentRecordsByOffice(demoOffice.id);
+  assert.equal(consents.length, 1);
+  assert.equal(consents[0].termVersion, LGPD_TERM_CURRENT.version);
+
+  // Limite de 1 caso na demo é contabilizado corretamente
+  assert.equal(await countCasesByOffice(demoOffice.id), 1);
+
+  // Registra prazo e confirma persistência após logout/novo login Google
+  const dl: ConfirmedDeadline = {
+    id: 'prazo-demo-1',
+    caseId: demoCase.id,
+    officeId: demoOffice.id,
+    title: 'Conferir documentos',
+    dueDate: '2027-02-10',
+    deadlineType: 'interno',
+    assignedToId: created.lawyer!.id,
+    assignedToName: created.lawyer!.name,
+    emailNotify: true,
+    sourceNote: 'Conferido manualmente',
+    confirmedBy: created.lawyer!.name,
+    confirmedAt: new Date().toISOString(),
+    completed: false,
+    alertsAck: { days7: false, days3: false, days1: false },
+  };
+  await saveDeadline(dl);
+
+  await revokeSession(created.session!.token);
+  assert.equal(await getSessionByToken(created.session!.token), null);
+
+  // Gera pedido Asaas pendente e processa webhook 2x (idempotência)
   const order: PurchaseOrder = {
-    id: 'ord-teste-400',
+    id: 'ord-400-test',
     officeId: demoOffice.id,
     officeName: demoOffice.name,
     ownerEmail: demoOffice.ownerEmail,
-    asaasCustomerId: 'cus_teste_1',
-    asaasPaymentId: 'pay_teste_400',
+    asaasCustomerId: 'cus_1',
+    asaasPaymentId: 'pay_400_test',
     checkoutUrl: 'https://sandbox.asaas.com/i/teste',
     pixQrCodeBase64: null,
     pixCopyPaste: null,
@@ -292,94 +223,131 @@ test('compra R$ 400 ativa escritório de forma idempotente preservando dados da 
     processedEventIds: [],
     confirmationEmailSentAt: null,
   };
-  savePurchaseOrder(order);
+  await savePurchaseOrder(order);
 
-  // 1º webhook Asaas libera definitivamente
-  const firstHit = activateOfficeFromOrderIdempotent({
-    asaasPaymentId: 'pay_teste_400',
-    eventId: 'evt_1',
+  const firstWebhook = await activateOfficeFromOrderIdempotent({
+    asaasPaymentId: 'pay_400_test',
+    eventId: 'evt_paid_1',
   });
-  assert.equal(firstHit.processed, true);
-  assert.equal(firstHit.alreadyPaid, false);
-  assert.equal(firstHit.office?.status, 'ativo');
-  assert.equal(firstHit.order?.status, 'pago');
-  assert.ok(firstHit.order?.receiptCode);
-  assert.ok(firstHit.order?.confirmationEmailSentAt);
+  assert.equal(firstWebhook.processed, true);
+  assert.equal(firstWebhook.alreadyPaid, false);
+  assert.equal(firstWebhook.office?.status, 'ativo');
+  assert.ok(firstWebhook.order?.receiptCode);
 
-  // 2º webhook duplicado é idempotente
-  const secondHit = activateOfficeFromOrderIdempotent({
-    asaasPaymentId: 'pay_teste_400',
-    eventId: 'evt_1',
+  const duplicateWebhook = await activateOfficeFromOrderIdempotent({
+    asaasPaymentId: 'pay_400_test',
+    eventId: 'evt_paid_1',
   });
-  assert.equal(secondHit.alreadyPaid, true);
+  assert.equal(duplicateWebhook.alreadyPaid, true);
 
-  // Dados da demo permanecem preservados após conversão
-  const preserved = getCasesByOffice(demoOffice.id);
-  assert.equal(preserved.length, 1);
-  assert.equal(preserved[0].id, 'caso-demo-conversao');
+  // Returning paid account entra com status ativo e dados preservados
+  const returningLogin = await authenticateWithGoogle({
+    email: 'paulo@conversao.com.br',
+    name: 'Dr. Paulo Souza',
+    uid: 'uid-paulo',
+    emailVerified: true,
+  });
+  assert.equal(returningLogin.isNewAccount, false);
+  assert.equal(returningLogin.office?.status, 'ativo');
+  assert.equal(returningLogin.session?.isDemoMode, false);
 
-  // Visão Admin exibe metadados e receita, sem nenhum relato de cliente
-  const overview = getAdminOverview();
+  const preservedCases = await getCasesByOffice(demoOffice.id);
+  assert.equal(preservedCases.length, 1);
+  assert.equal(preservedCases[0].originalNarrative, narrative);
+  assert.equal((await getDeadlinesByOffice(demoOffice.id)).length, 1);
+
+  // Admin vê metadados e receita, nunca o relato
+  const overview = await getAdminOverview();
   assert.equal(overview.metrics.totalRevenueCents, PRODUCT_PRICE_CENTS);
-  const meta = overview.offices.find((o) => o.id === demoOffice.id);
-  assert.ok(meta);
+  assert.equal(overview.metrics.convertedFromDemo, 1);
+  const meta = overview.offices.find((o) => o.id === demoOffice.id)!;
   assert.equal(meta.casesCount, 1);
   assert.equal('originalNarrative' in meta, false);
 
-  // Bloqueio manual pelo Admin exige e registra justificativa
-  adminSetOfficeStatus({
-    adminEmail: 'comercial@avatix.com.br',
-    officeId: demoOffice.id,
-    status: 'bloqueado',
-    reason: 'Solicitação de revisão cadastral',
-  });
-  assert.equal(getOfficeById(demoOffice.id)?.status, 'bloqueado');
-
-  resetDemoDataToDefault();
+  // Backup exportado mantém relatos criptografados e registra metadados em backups
+  const bkp = await exportEncryptedBackupSnapshot(ADMIN_EMAIL);
+  const exportedCases = (bkp.snapshot.collections as { cases: StoredLegalCaseDoc[] }).cases;
+  assert.equal(exportedCases.length, 1);
+  assert.equal('originalNarrative' in exportedCases[0], false);
+  assert.ok(exportedCases[0].encryptedNarrative.cipherText);
+  assert.equal((await listBackupSnapshots()).length, 1);
 });
 
-test('isolamento estrito por escritório, equipe com TOTP e auditoria sem repetição', () => {
-  resetDemoDataToDefault();
-  const camilaCases = getCasesByOffice('office-camila-nogueira');
-  assert.equal(getCaseByIdForOffice(camilaCases[0].id, 'office-silva-rocha'), null);
-  assert.equal(deleteCaseForOffice(camilaCases[0].id, 'office-silva-rocha'), false);
+test('isolamento por escritório, cadastro direto por e-mail sem 2FA, exclusão LGPD preserva logs e bloqueio revoga sessões', async () => {
+  const adapter = createInMemoryDbAdapter();
+  setStoreAdapter(adapter);
 
-  const added = addTeamMemberToOffice({
-    officeId: 'office-silva-rocha',
-    name: 'Dra. Ana Paula (Fictício)',
-    oab: 'OAB/SP 999.300',
-    email: 'anapaula@silvarocha.ficticio.br',
+  const demo = await createDirectDemoSession();
+  assert.equal(demo.office.id, 'office-silva-rocha');
+
+  const officeB = await registerOfficeDirect({
+    officeName: 'Escritório B Isolado',
+    lawyerName: 'Dra. Camila Nogueira',
+    oab: 'OAB/MG 998.412',
+    email: 'camila@escritoriob.com.br',
+    ownerDocument: '12345678909',
+    password: 'senhaSegura2026',
+    intendedFlow: 'demo',
+  });
+  assert.ok(officeB.session && officeB.office && officeB.lawyer);
+
+  const loginB = await authenticateByEmailAndPasswordDirect(
+    'camila@escritoriob.com.br',
+    'senhaSegura2026'
+  );
+  assert.ok(loginB.session);
+
+  const caseB = makeCase({
+    id: 'caso-isolado-b',
+    officeId: officeB.office.id,
+    clientName: 'Cliente B',
+    narrative: 'Narrativa exclusiva do escritório B.',
+  });
+  await saveCaseEncrypted(caseB, true);
+
+  // Escritório A não acessa nem exclui dados do escritório B
+  assert.equal(await getCaseByIdForOffice(caseB.id, demo.office.id), null);
+  assert.equal(await deleteCaseForOffice(caseB.id, demo.office.id), false);
+
+  // Adiciona membro sem TOTP
+  const added = await addTeamMemberToOffice({
+    officeId: officeB.office.id,
+    name: 'Dr. João Mendes',
+    oab: 'OAB/MG 123.000',
+    email: 'joao@escritoriob.com.br',
     role: 'Associado(a)',
     password: 'senhaEquipe123',
   });
-  assert.ok(added.member && added.totpSecret && added.otpauthUri);
+  assert.ok(added.member);
+  assert.equal(added.member.twoFactorEnabled, false);
 
-  // Auditoria deduplica eventos idênticos em sequência curta
-  const beforeLen = getAccessLogsByOffice('office-silva-rocha').length;
-  appendAccessLog({
-    officeId: 'office-silva-rocha',
-    userId: 'lawyer-beatriz',
-    userName: 'Dra. Beatriz Silva',
-    action: 'Abriu o relato original para conferência',
-    targetType: 'case',
-    targetId: 'caso-ficticio-101',
-    targetLabel: 'Marcos Vinícius',
+  // Exclusão LGPD apaga caso mas preserva trilha de auditoria
+  await appendAccessLog({
+    officeId: officeB.office.id,
+    userId: officeB.lawyer.id,
+    userName: officeB.lawyer.name,
+    action: 'Excluiu caso para teste LGPD',
+    targetType: 'lgpd',
+    targetId: caseB.id,
+    targetLabel: caseB.clientName,
   });
-  appendAccessLog({
-    officeId: 'office-silva-rocha',
-    userId: 'lawyer-beatriz',
-    userName: 'Dra. Beatriz Silva',
-    action: 'Abriu o relato original para conferência',
-    targetType: 'case',
-    targetId: 'caso-ficticio-101',
-    targetLabel: 'Marcos Vinícius',
+  const logsBefore = await getAccessLogsByOffice(officeB.office.id);
+  assert.equal(await deleteCaseForOffice(caseB.id, officeB.office.id), true);
+  assert.equal((await getCasesByOffice(officeB.office.id)).length, 0);
+  assert.equal((await getAccessLogsByOffice(officeB.office.id)).length, logsBefore.length);
+
+  // Bloqueio administrativo revoga sessões ativas do escritório
+  await adminSetOfficeStatus({
+    adminEmail: ADMIN_EMAIL,
+    officeId: officeB.office.id,
+    status: 'bloqueado',
+    reason: 'Bloqueio preventivo para verificação cadastral',
   });
-  assert.equal(getAccessLogsByOffice('office-silva-rocha').length, beforeLen + 1);
+  assert.equal((await getOfficeById(officeB.office.id))?.status, 'bloqueado');
+  assert.equal(await getSessionByToken(loginB.session.token), null);
 
-  // Verifica confirmação de reset de senha (sem expor código fora do servidor)
-  assert.equal(confirmPasswordReset('inexistente@exemplo.br', '123456', 'novaSenha123'), false);
-
-  resetDemoDataToDefault();
+  // Reset de senha inexistente falha silenciosamente
+  assert.equal(await confirmPasswordReset('inexistente@exemplo.br', '123456', 'novaSenha123'), false);
 });
 
 test('gerador Pix EMV produz payload válido com CRC16 e matriz QR 25x25', () => {

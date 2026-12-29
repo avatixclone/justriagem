@@ -31,7 +31,7 @@ const FAQ_ITEMS = [
   },
   {
     q: 'O que está incluído na demonstração gratuita?',
-    a: 'Ao clicar em "Testar grátis", você cadastra seu escritório com verificação em duas etapas (2FA) e pode conduzir 1 atendimento completo do início ao fim (consentimento LGPD, áudio ou texto, ficha revisada, prazo e proposta Pix). Ao adquirir a licença definitiva, tudo o que você cadastrou continua salvo na mesma conta.',
+    a: 'Ao clicar em "Testar grátis", você entra com Google ou cria sua conta com e-mail e pode conduzir 1 atendimento completo do início ao fim (consentimento LGPD, áudio ou texto, ficha revisada, prazo e proposta Pix). Ao adquirir a licença definitiva, tudo o que você cadastrou continua salvo na mesma conta.',
   },
   {
     q: 'Os dados dos clientes ficam isolados entre escritórios?',

@@ -1,0 +1,7 @@
+{
+  "firestore": {
+    "database": "ai-studio-justriagem-e9f5b658-184f-4339-8f52-66072295daf8",
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  }
+}

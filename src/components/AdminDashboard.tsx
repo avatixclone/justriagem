@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   Ban,
   CheckCircle2,
+  DatabaseBackup,
+  Download,
   History,
   LogOut,
   RefreshCw,
@@ -12,6 +14,7 @@ import {
 import type {
   AdminActionLog,
   AdminOfficeMetadata,
+  BackupExportSummary,
   LawyerProfile,
   OfficeAccountStatus,
   PurchaseOrder,
@@ -39,6 +42,8 @@ export function AdminDashboard({ token, adminUser, onLogout }: AdminDashboardPro
   const [offices, setOffices] = useState<AdminOfficeMetadata[]>([]);
   const [orders, setOrders] = useState<PurchaseOrder[]>([]);
   const [adminLogs, setAdminLogs] = useState<AdminActionLog[]>([]);
+  const [backups, setBackups] = useState<BackupExportSummary[]>([]);
+  const [exportingBackup, setExportingBackup] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [syncText, setSyncText] = useState<string | null>(null);
@@ -53,9 +58,14 @@ export function AdminDashboard({ token, adminUser, onLogout }: AdminDashboardPro
   const loadOverview = useCallback(async () => {
     setError(null);
     try {
-      const res = await fetch('/api/admin/overview', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const [res, bkpRes] = await Promise.all([
+        fetch('/api/admin/overview', {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+        fetch('/api/admin/backups', {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+      ]);
       const data = await res.json();
       if (!res.ok) {
         setError(data.error || 'Não foi possível carregar os dados administrativos.');
@@ -65,6 +75,10 @@ export function AdminDashboard({ token, adminUser, onLogout }: AdminDashboardPro
       setOffices(data.offices ?? []);
       setOrders(data.orders ?? []);
       setAdminLogs(data.adminLogs ?? []);
+      if (bkpRes.ok) {
+        const bkpData = await bkpRes.json();
+        setBackups(bkpData.backups ?? []);
+      }
       setSyncText(
         `Atualizado às ${new Date().toLocaleTimeString('pt-BR', {
           hour: '2-digit',
@@ -81,6 +95,36 @@ export function AdminDashboard({ token, adminUser, onLogout }: AdminDashboardPro
   useEffect(() => {
     loadOverview();
   }, [loadOverview]);
+
+  const handleExportBackupNow = async () => {
+    setError(null);
+    setExportingBackup(true);
+    try {
+      const res = await fetch('/api/admin/backup/export', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        setError(errData.error || 'Não foi possível gerar o backup agora.');
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `justriagem-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      await loadOverview();
+    } catch {
+      setError('Erro de conexão ao exportar backup criptografado.');
+    } finally {
+      setExportingBackup(false);
+    }
+  };
 
   const handleOpenStatusModal = (office: AdminOfficeMetadata, status: OfficeAccountStatus) => {
     setTargetOffice(office);
@@ -410,6 +454,52 @@ export function AdminDashboard({ token, adminUser, onLogout }: AdminDashboardPro
             )}
           </section>
         </div>
+
+        {/* Encrypted Backup & Export */}
+        <section className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <DatabaseBackup className="w-4 h-4 text-[#162947]" />
+                <h2 className="text-base font-bold text-slate-900">
+                  Backup e exportação (relatos mantidos criptografados)
+                </h2>
+              </div>
+              <p className="text-xs text-slate-600">
+                Gera snapshot completo das coleções Firestore mantendo relatos e transcrições cifrados com AES-256-GCM. Endpoint para agendamento diário via Cloud Scheduler: <code className="font-mono-tabular text-slate-800">POST /api/internal/backup</code> (cabeçalho <code className="font-mono-tabular text-slate-800">x-backup-secret</code>).
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleExportBackupNow}
+              disabled={exportingBackup}
+              className="min-h-[42px] px-4 py-2 bg-[#162947] hover:bg-[#1E3A63] disabled:opacity-60 text-white text-xs font-semibold rounded-xl inline-flex items-center gap-1.5 whitespace-nowrap self-start sm:self-auto"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{exportingBackup ? 'Gerando...' : 'Gerar backup agora'}</span>
+            </button>
+          </div>
+
+          {backups.length === 0 ? (
+            <p className="text-xs text-slate-500">Nenhuma exportação de backup registrada ainda.</p>
+          ) : (
+            <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden max-h-60 overflow-y-auto">
+              {backups.map((b) => (
+                <div key={b.id} className="p-3.5 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <div className="font-semibold text-slate-900 font-mono-tabular">{b.id}</div>
+                    <div className="text-slate-500">
+                      Disparado por {b.triggeredBy} · {b.counts.offices} escritório(s) · {b.counts.cases} atendimento(s) · {b.counts.accessLogs} log(s)
+                    </div>
+                  </div>
+                  <div className="font-mono-tabular text-[11px] text-slate-500 whitespace-nowrap">
+                    {new Date(b.createdAt).toLocaleString('pt-BR')}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
       </main>
 
       {/* Manual Status Justification Modal */}

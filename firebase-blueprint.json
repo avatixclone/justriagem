@@ -1,0 +1,186 @@
+{
+  "entities": {
+    "Office": {
+      "title": "Office",
+      "description": "Law office tenant record with subscription status, demo quota, and Pix settings.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "ownerEmail": { "type": "string", "format": "email", "maxLength": 200 },
+        "ownerDocument": { "type": "string", "maxLength": 40 },
+        "planLabel": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["demo", "ativo", "bloqueado"] },
+        "statusReason": { "type": "string", "maxLength": 500 },
+        "demoCaseLimit": { "type": "number" },
+        "memberCount": { "type": "number" },
+        "city": { "type": "string", "maxLength": 120 },
+        "pixKey": { "type": "string", "maxLength": 160 },
+        "pixKeyType": { "type": "string", "enum": ["CNPJ", "CPF", "E-mail", "Aleatória"] },
+        "pixBeneficiary": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "lastAccessAt": { "type": "string", "format": "date-time" },
+        "paymentStatus": { "type": "string", "enum": ["nenhum", "pendente", "pago", "falhou"] },
+        "paidAt": { "type": "string", "format": "date-time" },
+        "receiptCode": { "type": "string", "maxLength": 80 }
+      },
+      "required": ["id", "name", "ownerEmail", "status", "demoCaseLimit", "createdAt", "lastAccessAt", "paymentStatus"]
+    },
+    "User": {
+      "title": "User",
+      "description": "Authenticated lawyer or SaaS administrator profile scoped to an officeId.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "officeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "oab": { "type": "string", "maxLength": 80 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "role": { "type": "string", "enum": ["Titular", "Associado(a)", "SuperAdmin"] },
+        "active": { "type": "boolean" },
+        "authProvider": { "type": "string", "enum": ["google", "password", "demo"] },
+        "googleUid": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "officeId", "name", "email", "role", "active"]
+    },
+    "Case": {
+      "title": "Case",
+      "description": "Client legal intake case with AES-256-GCM encrypted narrative and transcript.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "officeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "clientName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "status": { "type": "string", "enum": ["aguardando_revisao", "revisado", "proposta_enviada", "pago"] },
+        "encryptionTag": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "officeId", "clientName", "status", "encryptionTag", "createdAt", "updatedAt"]
+    },
+    "Deadline": {
+      "title": "Deadline",
+      "description": "Lawyer-confirmed manual deadline with 7/3/1 day alerts.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "caseId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "officeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "dueDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "deadlineType": { "type": "string", "enum": ["processual", "interno"] },
+        "completed": { "type": "boolean" },
+        "confirmedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "caseId", "officeId", "title", "dueDate", "deadlineType", "completed", "confirmedAt"]
+    },
+    "FeeProposal": {
+      "title": "FeeProposal",
+      "description": "Office fee proposal and manual Pix billing payload created after lawyer review.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "caseId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "officeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "amountCents": { "type": "number" },
+        "status": { "type": "string", "enum": ["rascunho", "enviada", "paga"] },
+        "validUntil": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "caseId", "officeId", "amountCents", "status", "validUntil", "createdAt"]
+    },
+    "AccessLog": {
+      "title": "AccessLog",
+      "description": "Human-readable audit trail of office actions scoped by officeId.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "officeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 180 },
+        "action": { "type": "string", "maxLength": 400 },
+        "targetType": { "type": "string", "enum": ["case", "auth", "deadline", "fee", "lgpd", "team", "billing"] },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "targetLabel": { "type": "string", "maxLength": 200 },
+        "timestamp": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "officeId", "userId", "userName", "action", "targetType", "timestamp"]
+    },
+    "Session": {
+      "title": "Session",
+      "description": "Persistent server-verified session token document.",
+      "type": "object",
+      "properties": {
+        "token": { "type": "string", "minLength": 16, "maxLength": 200 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "officeId": { "type": "string", "maxLength": 128 },
+        "isDemoMode": { "type": "boolean" },
+        "isAdmin": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["token", "userId", "officeId", "isDemoMode", "isAdmin", "createdAt"]
+    },
+    "PaymentOrder": {
+      "title": "PaymentOrder",
+      "description": "Asaas R$ 400 single-payment purchase order with idempotent webhook tracking.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "officeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "asaasPaymentId": { "type": "string", "maxLength": 128 },
+        "amountCents": { "type": "number" },
+        "status": { "type": "string", "enum": ["pendente", "pago", "falhou"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "officeId", "asaasPaymentId", "amountCents", "status", "createdAt"]
+    },
+    "ConsentRecord": {
+      "title": "ConsentRecord",
+      "description": "Versioned LGPD consent proof persisted per client/case.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "officeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "caseId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "clientName": { "type": "string", "maxLength": 200 },
+        "termVersion": { "type": "string", "maxLength": 20 },
+        "termDate": { "type": "string", "maxLength": 20 },
+        "channel": { "type": "string", "enum": ["Presencial", "WhatsApp", "Formulário Web", "Telefone"] },
+        "purposeSummary": { "type": "string", "maxLength": 500 },
+        "recordedBy": { "type": "string", "maxLength": 180 },
+        "grantedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "officeId", "caseId", "termVersion", "channel", "grantedAt"]
+    },
+    "AdminLog": {
+      "title": "AdminLog",
+      "description": "Immutable SaaS admin metadata-only audit log.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "adminEmail": { "type": "string", "format": "email", "maxLength": 200 },
+        "officeId": { "type": "string", "maxLength": 128 },
+        "officeName": { "type": "string", "maxLength": 200 },
+        "action": { "type": "string", "maxLength": 300 },
+        "reason": { "type": "string", "maxLength": 500 },
+        "timestamp": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "adminEmail", "officeId", "action", "reason", "timestamp"]
+    }
+  },
+  "firestore": {
+    "/offices/{officeId}": { "schema": { "$ref": "#/entities/Office" }, "description": "Tenant offices metadata and billing state (server-only via Admin SDK)." },
+    "/users/{userId}": { "schema": { "$ref": "#/entities/User" }, "description": "Lawyer and admin accounts scoped by officeId (server-only via Admin SDK)." },
+    "/cases/{caseId}": { "schema": { "$ref": "#/entities/Case" }, "description": "Encrypted client intake cases scoped by officeId (server-only via Admin SDK)." },
+    "/deadlines/{deadlineId}": { "schema": { "$ref": "#/entities/Deadline" }, "description": "Lawyer-confirmed manual deadlines scoped by officeId (server-only via Admin SDK)." },
+    "/feeProposals/{proposalId}": { "schema": { "$ref": "#/entities/FeeProposal" }, "description": "Fee proposals and Pix charges scoped by officeId (server-only via Admin SDK)." },
+    "/accessLogs/{logId}": { "schema": { "$ref": "#/entities/AccessLog" }, "description": "Office audit logs scoped by officeId (server-only via Admin SDK)." },
+    "/sessions/{token}": { "schema": { "$ref": "#/entities/Session" }, "description": "Persistent server session records surviving container restarts (server-only via Admin SDK)." },
+    "/payments/{orderId}": { "schema": { "$ref": "#/entities/PaymentOrder" }, "description": "Asaas R$ 400 purchase orders and webhook event ids (server-only via Admin SDK)." },
+    "/consentRecords/{consentId}": { "schema": { "$ref": "#/entities/ConsentRecord" }, "description": "Versioned LGPD consent proofs per case (server-only via Admin SDK)." },
+    "/adminLogs/{adminLogId}": { "schema": { "$ref": "#/entities/AdminLog" }, "description": "SaaS administration audit log (server-only via Admin SDK)." }
+  }
+}

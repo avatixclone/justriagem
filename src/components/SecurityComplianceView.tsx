@@ -1,11 +1,9 @@
 import React, { useState } from 'react';
-import QRCode from 'qrcode';
 import {
   CreditCard,
   Download,
   FileCheck2,
   History,
-  KeyRound,
   Lock,
   Plus,
   RotateCcw,
@@ -51,12 +49,6 @@ export function SecurityComplianceView({
   const [memberRole, setMemberRole] = useState<'Titular' | 'Associado(a)'>('Associado(a)');
   const [memberPassword, setMemberPassword] = useState('');
   const [savingMember, setSavingMember] = useState(false);
-  const [newMemberTotp, setNewMemberTotp] = useState<{
-    name: string;
-    email: string;
-    secret: string;
-    qrDataUrl: string;
-  } | null>(null);
 
   const [showResetConfirm, setShowResetConfirm] = useState(false);
   const [resettingDemo, setResettingDemo] = useState(false);
@@ -90,17 +82,6 @@ export function SecurityComplianceView({
         return;
       }
       onTeamUpdated(data.officeMembers as LawyerProfile[]);
-      if (data.otpauthUri && data.totpSecret) {
-        const qrDataUrl = await QRCode.toDataURL(data.otpauthUri, { width: 160, margin: 1 }).catch(
-          () => ''
-        );
-        setNewMemberTotp({
-          name: memberName,
-          email: memberEmail,
-          secret: data.totpSecret,
-          qrDataUrl,
-        });
-      }
       setMemberName('');
       setMemberOab('');
       setMemberEmail('');
@@ -219,10 +200,10 @@ export function SecurityComplianceView({
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-1.5">
           <div className="flex items-center gap-2 text-xs font-semibold text-slate-800">
-            <KeyRound className="w-4 h-4 text-[#162947]" />
-            <span>Verificação em duas etapas</span>
+            <ShieldCheck className="w-4 h-4 text-[#162947]" />
+            <span>Acesso da equipe</span>
           </div>
-          <div className="text-sm font-semibold text-emerald-700">Protegida para toda a equipe</div>
+          <div className="text-sm font-semibold text-emerald-700">Login Google ou e-mail</div>
           <p className="text-xs text-slate-500">
             Conectado como {user.name} ({user.role}).
           </p>
@@ -302,41 +283,6 @@ export function SecurityComplianceView({
         )}
       </section>
 
-      {newMemberTotp && (
-        <section className="p-5 rounded-2xl bg-slate-50 border border-slate-300 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="text-sm font-bold text-slate-900">
-              Configurar autenticador 2FA para {newMemberTotp.name} ({newMemberTotp.email})
-            </div>
-            <button
-              type="button"
-              onClick={() => setNewMemberTotp(null)}
-              className="text-xs font-medium text-slate-600 hover:text-slate-900 underline"
-            >
-              Fechar
-            </button>
-          </div>
-          <p className="text-xs text-slate-600">
-            Peça ao profissional para escanear o QR Code abaixo no Google Authenticator ou Authy antes
-            do primeiro login. Esta chave não será exibida novamente.
-          </p>
-          <div className="flex flex-col sm:flex-row items-center gap-4">
-            {newMemberTotp.qrDataUrl && (
-              <img
-                src={newMemberTotp.qrDataUrl}
-                alt="QR Code TOTP do novo membro"
-                className="w-36 h-36 bg-white p-1.5 rounded-xl border border-slate-200"
-              />
-            )}
-            <div className="text-xs text-slate-700 space-y-1">
-              <div className="font-semibold">Chave manual TOTP:</div>
-              <div className="font-mono-tabular bg-white px-3 py-2 rounded-lg border border-slate-200 break-all">
-                {newMemberTotp.secret}
-              </div>
-            </div>
-          </div>
-        </section>
-      )}
 
       {/* Office Team & Permissions Management (1-5 users) */}
       <section className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">

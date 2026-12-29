@@ -1,11 +1,11 @@
 import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
 import type {
   AccessLogEntry,
   AdminActionLog,
   AdminOfficeMetadata,
+  BackupExportSummary,
   ConfirmedDeadline,
+  ConsentRecord,
   FeeProposal,
   LawyerProfile,
   LegalCase,
@@ -13,83 +13,37 @@ import type {
   OfficeAccountStatus,
   PurchaseOrder,
 } from '../types.ts';
-import { LGPD_TERM_CURRENT, PRODUCT_PRICE_CENTS } from '../types.ts';
-import { buildPixPayload } from '../utils/pix.ts';
-import { buildOtpAuthUri, generateTotpSecret, verifyTotpCode } from './totp.ts';
-
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const STORE_FILE = path.join(DATA_DIR, 'justriagem-store.json');
-const KEY_FILE = path.join(DATA_DIR, '.local-enc-key');
+import { LGPD_TERM_CURRENT } from '../types.ts';
+import { decryptText, encryptText, type EncryptedBlob } from './crypto.ts';
+import { getFirebaseAdminFirestore } from './firebaseAdmin.ts';
+import { createFirestoreDbAdapter, type StoreDbAdapter } from './storeAdapter.ts';
 
 export const ADMIN_EMAIL = 'comercial@avatix.com.br';
 
-function ensureDataDir(): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-  }
-}
+export const COLLECTIONS = {
+  offices: 'offices',
+  users: 'users',
+  cases: 'cases',
+  deadlines: 'deadlines',
+  feeProposals: 'feeProposals',
+  accessLogs: 'accessLogs',
+  sessions: 'sessions',
+  payments: 'payments',
+  consentRecords: 'consentRecords',
+  adminLogs: 'adminLogs',
+  backups: 'backups',
+  passwordResets: 'passwordResets',
+} as const;
 
-function resolveEncryptionKey(): Buffer {
-  if (process.env.DATA_ENCRYPTION_KEY && process.env.DATA_ENCRYPTION_KEY.trim()) {
-    return crypto.createHash('sha256').update(process.env.DATA_ENCRYPTION_KEY).digest();
-  }
-  ensureDataDir();
-  if (fs.existsSync(KEY_FILE)) {
-    const hex = fs.readFileSync(KEY_FILE, 'utf8').trim();
-    if (/^[0-9a-f]{64}$/i.test(hex)) {
-      return Buffer.from(hex, 'hex');
-    }
-  }
-  const fresh = crypto.randomBytes(32);
-  fs.writeFileSync(KEY_FILE, fresh.toString('hex'), { mode: 0o600 });
-  return fresh;
-}
-
-const RAW_ENC_KEY = resolveEncryptionKey();
-
-interface EncryptedBlob {
-  iv: string;
-  tag: string;
-  cipherText: string;
-}
-
-function encryptText(plain: string): EncryptedBlob {
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', RAW_ENC_KEY, iv);
-  const encrypted = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  return {
-    iv: iv.toString('base64'),
-    tag: tag.toString('base64'),
-    cipherText: encrypted.toString('base64'),
-  };
-}
-
-function decryptText(blob: EncryptedBlob): string {
-  const decipher = crypto.createDecipheriv(
-    'aes-256-gcm',
-    RAW_ENC_KEY,
-    Buffer.from(blob.iv, 'base64')
-  );
-  decipher.setAuthTag(Buffer.from(blob.tag, 'base64'));
-  const decrypted = Buffer.concat([
-    decipher.update(Buffer.from(blob.cipherText, 'base64')),
-    decipher.final(),
-  ]);
-  return decrypted.toString('utf8');
-}
-
-interface StoredLegalCase {
-  meta: Omit<LegalCase, 'originalNarrative' | 'transcriptText'>;
+export interface StoredLegalCaseDoc
+  extends Omit<LegalCase, 'originalNarrative' | 'transcriptText'> {
   encryptedNarrative: EncryptedBlob;
   encryptedTranscript: EncryptedBlob | null;
 }
 
-interface StoredLawyerCredential {
-  profile: LawyerProfile;
+export interface StoredUserDoc extends LawyerProfile {
   passwordSalt: string;
   passwordHashHex: string;
-  totpSecretEnc: EncryptedBlob;
   passwordClaimed: boolean;
 }
 
@@ -100,48 +54,45 @@ export interface SessionRecord {
   isDemoMode: boolean;
   isAdmin: boolean;
   createdAt: string;
-  twoFactorVerified: boolean;
+  expiresAt: string;
+  authProvider: 'google' | 'password' | 'demo';
 }
 
-interface PendingTwoFactorChallenge {
-  challengeId: string;
+interface StoredSessionDoc {
+  tokenHash: string;
   userId: string;
   officeId: string;
+  isDemoMode: boolean;
   isAdmin: boolean;
-  expiresAt: number;
+  createdAt: string;
+  expiresAt: string;
+  authProvider: 'google' | 'password' | 'demo';
 }
 
-interface PendingRegistration {
-  registrationId: string;
-  officeName: string;
-  lawyerName: string;
-  oab: string;
+interface StoredPasswordResetDoc {
   email: string;
-  ownerDocument: string;
-  passwordSalt: string;
-  passwordHashHex: string;
-  totpSecret: string;
-  intendedFlow: 'demo' | 'purchase';
+  codeHash: string;
   expiresAt: number;
+  createdAt: string;
 }
 
-interface PendingPasswordReset {
-  email: string;
-  code: string;
-  expiresAt: number;
+let customAdapter: StoreDbAdapter | null = null;
+let firestoreAdapter: StoreDbAdapter | null = null;
+
+export function setStoreAdapter(adapter: StoreDbAdapter | null): void {
+  customAdapter = adapter;
 }
 
-interface PersistedSnapshot {
-  version: number;
-  offices: Office[];
-  lawyers: StoredLawyerCredential[];
-  cases: StoredLegalCase[];
-  deadlines: ConfirmedDeadline[];
-  feeProposals: FeeProposal[];
-  accessLogs: AccessLogEntry[];
-  purchaseOrders: PurchaseOrder[];
-  adminLogs: AdminActionLog[];
-  sessions: SessionRecord[];
+function getDb(): StoreDbAdapter {
+  if (customAdapter) return customAdapter;
+  if (!firestoreAdapter) {
+    firestoreAdapter = createFirestoreDbAdapter(getFirebaseAdminFirestore());
+  }
+  return firestoreAdapter;
+}
+
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex');
 }
 
 function relativeIsoDate(daysFromToday: number): string {
@@ -152,6 +103,10 @@ function relativeIsoDate(daysFromToday: number): string {
 
 function minutesAgoIso(minutes: number): string {
   return new Date(Date.now() - minutes * 60_000).toISOString();
+}
+
+function sessionExpiryIso(days = 7): string {
+  return new Date(Date.now() + days * 86_400_000).toISOString();
 }
 
 function hashPassword(password: string, salt?: string): { salt: string; hashHex: string } {
@@ -168,52 +123,151 @@ function checkPassword(password: string, salt: string, expectedHex: string): boo
   return crypto.timingSafeEqual(candidate, expected);
 }
 
-const officesMap = new Map<string, Office>();
-const lawyerCredentials = new Map<string, StoredLawyerCredential>();
-const storedCases = new Map<string, StoredLegalCase>();
-const deadlines = new Map<string, ConfirmedDeadline>();
-const feeProposals = new Map<string, FeeProposal>();
-const accessLogs: AccessLogEntry[] = [];
-const purchaseOrders = new Map<string, PurchaseOrder>();
-const adminLogs: AdminActionLog[] = [];
-const activeSessions = new Map<string, SessionRecord>();
-
-const pendingChallenges = new Map<string, PendingTwoFactorChallenge>();
-const pendingRegistrations = new Map<string, PendingRegistration>();
-const pendingResets = new Map<string, PendingPasswordReset>();
-
-function persistToDisk(): void {
-  ensureDataDir();
-  const snapshot: PersistedSnapshot = {
-    version: 3,
-    offices: Array.from(officesMap.values()),
-    lawyers: Array.from(lawyerCredentials.values()),
-    cases: Array.from(storedCases.values()),
-    deadlines: Array.from(deadlines.values()),
-    feeProposals: Array.from(feeProposals.values()),
-    accessLogs,
-    purchaseOrders: Array.from(purchaseOrders.values()),
-    adminLogs,
-    sessions: Array.from(activeSessions.values()),
+function stripPrivateUserFields(doc: StoredUserDoc): LawyerProfile {
+  const {
+    passwordSalt: _salt,
+    passwordHashHex: _hash,
+    passwordClaimed: _claimed,
+    ...profile
+  } = doc;
+  return {
+    ...profile,
+    twoFactorEnabled: false,
   };
-  const tmpFile = `${STORE_FILE}.tmp`;
-  fs.writeFileSync(tmpFile, JSON.stringify(snapshot, null, 2), { mode: 0o600 });
-  fs.renameSync(tmpFile, STORE_FILE);
 }
 
-function seedInitialData(): void {
-  officesMap.clear();
-  lawyerCredentials.clear();
-  storedCases.clear();
-  deadlines.clear();
-  feeProposals.clear();
-  accessLogs.length = 0;
-  purchaseOrders.clear();
-  adminLogs.length = 0;
-  activeSessions.clear();
+function encodeCaseDoc(c: LegalCase): StoredLegalCaseDoc {
+  const { originalNarrative, transcriptText, ...meta } = c;
+  return {
+    ...meta,
+    encryptedNarrative: encryptText(originalNarrative),
+    encryptedTranscript: transcriptText !== null ? encryptText(transcriptText) : null,
+  };
+}
 
-  const demoOffice1: Office = {
-    id: 'office-silva-rocha',
+function decodeCaseDoc(doc: StoredLegalCaseDoc): LegalCase {
+  const { encryptedNarrative, encryptedTranscript, ...meta } = doc;
+  return {
+    ...meta,
+    attachments: meta.attachments ?? [],
+    intakeSheet: {
+      ...meta.intakeSheet,
+      aiSuggestions: meta.intakeSheet?.aiSuggestions ?? [],
+    },
+    originalNarrative: decryptText(encryptedNarrative),
+    transcriptText: encryptedTranscript ? decryptText(encryptedTranscript) : null,
+  };
+}
+
+function buildConsentRecordFromCase(c: LegalCase): ConsentRecord {
+  return {
+    id: `consent-${c.id}`,
+    officeId: c.officeId,
+    caseId: c.id,
+    clientName: c.clientName,
+    granted: c.consent.granted,
+    grantedAt: c.consent.grantedAt,
+    channel: c.consent.channel,
+    purposeSummary: c.consent.purposeSummary,
+    recordedBy: c.consent.recordedBy,
+    termVersion: c.consent.termVersion,
+    termDate: c.consent.termDate,
+  };
+}
+
+async function createSessionDoc(params: {
+  userId: string;
+  officeId: string;
+  isDemoMode: boolean;
+  isAdmin: boolean;
+  authProvider: 'google' | 'password' | 'demo';
+}): Promise<SessionRecord> {
+  const token = crypto.randomBytes(32).toString('hex');
+  const tokenHash = sha256Hex(token);
+  const now = new Date().toISOString();
+  const expiresAt = sessionExpiryIso(7);
+  const stored: StoredSessionDoc = {
+    tokenHash,
+    userId: params.userId,
+    officeId: params.officeId,
+    isDemoMode: params.isDemoMode,
+    isAdmin: params.isAdmin,
+    createdAt: now,
+    expiresAt,
+    authProvider: params.authProvider,
+  };
+  await getDb().setDoc(COLLECTIONS.sessions, tokenHash, stored as unknown as Record<string, unknown>);
+  return {
+    token,
+    userId: params.userId,
+    officeId: params.officeId,
+    isDemoMode: params.isDemoMode,
+    isAdmin: params.isAdmin,
+    createdAt: now,
+    expiresAt,
+    authProvider: params.authProvider,
+  };
+}
+
+async function findUserDocByEmail(email: string): Promise<StoredUserDoc | null> {
+  const normalized = email.trim().toLowerCase();
+  const rows = await getDb().queryDocs<StoredUserDoc>(COLLECTIONS.users, {
+    filters: [{ field: 'email', op: '==', value: normalized }],
+    limit: 1,
+  });
+  return rows[0] ?? null;
+}
+
+// ---------- Demo Seed (Explicit Sandbox Only — never overwrites real offices) ----------
+
+export async function ensureSeededDemoOffice(): Promise<{ office: Office; lawyer: LawyerProfile }> {
+  const db = getDb();
+  const existingOffice = await db.getDoc<Office>(COLLECTIONS.offices, 'office-silva-rocha');
+  const existingLawyer = await db.getDoc<StoredUserDoc>(COLLECTIONS.users, 'lawyer-beatriz');
+  if (existingOffice && existingLawyer) {
+    return { office: existingOffice, lawyer: stripPrivateUserFields(existingLawyer) };
+  }
+  await seedDemoSandboxRecords();
+  const office = (await db.getDoc<Office>(COLLECTIONS.offices, 'office-silva-rocha'))!;
+  const lawyer = (await db.getDoc<StoredUserDoc>(COLLECTIONS.users, 'lawyer-beatriz'))!;
+  return { office, lawyer: stripPrivateUserFields(lawyer) };
+}
+
+export async function seedDemoSandboxRecords(): Promise<void> {
+  const db = getDb();
+  const demoOfficeId = 'office-silva-rocha';
+  const now = new Date().toISOString();
+
+  // Delete existing demo office cases, deadlines, proposals (keep audit logs)
+  const existingCases = await db.queryDocs<StoredLegalCaseDoc>(COLLECTIONS.cases, {
+    filters: [{ field: 'officeId', op: '==', value: demoOfficeId }],
+  });
+  const existingDeadlines = await db.queryDocs<ConfirmedDeadline>(COLLECTIONS.deadlines, {
+    filters: [{ field: 'officeId', op: '==', value: demoOfficeId }],
+  });
+  const existingProposals = await db.queryDocs<FeeProposal>(COLLECTIONS.feeProposals, {
+    filters: [{ field: 'officeId', op: '==', value: demoOfficeId }],
+  });
+
+  const cleanupOps = [
+    ...existingCases.map((c) => ({ type: 'delete' as const, collection: COLLECTIONS.cases, id: c.id })),
+    ...existingDeadlines.map((d) => ({
+      type: 'delete' as const,
+      collection: COLLECTIONS.deadlines,
+      id: d.id,
+    })),
+    ...existingProposals.map((p) => ({
+      type: 'delete' as const,
+      collection: COLLECTIONS.feeProposals,
+      id: p.id,
+    })),
+  ];
+  if (cleanupOps.length > 0) {
+    await db.runBatch(cleanupOps);
+  }
+
+  const demoOffice: Office = {
+    id: demoOfficeId,
     name: 'Silva & Rocha Advogados (Fictício)',
     ownerEmail: 'beatriz@silvarocha.ficticio.br',
     ownerDocument: '00.000.000/0001-99',
@@ -227,111 +281,57 @@ function seedInitialData(): void {
     pixKeyType: 'CNPJ',
     pixBeneficiary: 'SILVA ROCHA ADVOGADOS',
     createdAt: minutesAgoIso(2400),
-    lastAccessAt: minutesAgoIso(60),
+    lastAccessAt: now,
     paymentStatus: 'nenhum',
     paidAt: null,
     receiptCode: null,
   };
 
-  const isolatedOffice2: Office = {
-    id: 'office-camila-nogueira',
-    name: 'Dra. Camila Nogueira — Autônoma (Fictício)',
-    ownerEmail: 'camila@nogueira.ficticio.br',
-    ownerDocument: '000.000.000-00',
-    planLabel: 'Escritório fictício (isolamento)',
-    status: 'ativo',
-    statusReason: 'Exemplo fictício para teste de isolamento entre escritórios',
-    demoCaseLimit: -1,
-    memberCount: 1,
-    city: 'Belo Horizonte',
-    pixKey: 'camila.ficticio@exemplo.com.br',
-    pixKeyType: 'E-mail',
-    pixBeneficiary: 'CAMILA NOGUEIRA ADV',
-    createdAt: minutesAgoIso(5000),
-    lastAccessAt: minutesAgoIso(180),
-    paymentStatus: 'nenhum',
-    paidAt: null,
-    receiptCode: null,
+  const randPass1 = hashPassword(crypto.randomBytes(24).toString('hex'));
+  const randPass2 = hashPassword(crypto.randomBytes(24).toString('hex'));
+
+  const beatriz: StoredUserDoc = {
+    id: 'lawyer-beatriz',
+    officeId: demoOfficeId,
+    name: 'Dra. Beatriz Silva',
+    oab: 'OAB/SP 999.104 (Fictício)',
+    email: 'beatriz@silvarocha.ficticio.br',
+    role: 'Titular',
+    twoFactorEnabled: false,
+    active: true,
+    authProvider: 'demo',
+    googleUid: null,
+    createdAt: minutesAgoIso(2400),
+    updatedAt: now,
+    passwordSalt: randPass1.salt,
+    passwordHashHex: randPass1.hashHex,
+    passwordClaimed: true,
   };
 
-  officesMap.set(demoOffice1.id, demoOffice1);
-  officesMap.set(isolatedOffice2.id, isolatedOffice2);
+  const lucas: StoredUserDoc = {
+    id: 'lawyer-lucas',
+    officeId: demoOfficeId,
+    name: 'Dr. Lucas Rocha',
+    oab: 'OAB/SP 999.218 (Fictício)',
+    email: 'lucas@silvarocha.ficticio.br',
+    role: 'Associado(a)',
+    twoFactorEnabled: false,
+    active: true,
+    authProvider: 'demo',
+    googleUid: null,
+    createdAt: minutesAgoIso(2300),
+    updatedAt: now,
+    passwordSalt: randPass2.salt,
+    passwordHashHex: randPass2.hashHex,
+    passwordClaimed: true,
+  };
 
-  // Admin AVATIX credential (bootstrap via process.env.ADMIN_BOOTSTRAP_PASSWORD or first-run claim UI)
-  const adminBootstrapPass = process.env.ADMIN_BOOTSTRAP_PASSWORD?.trim();
-  const adminPass = adminBootstrapPass ? hashPassword(adminBootstrapPass) : { salt: '', hashHex: '' };
-  lawyerCredentials.set('admin-elizandro', {
-    profile: {
-      id: 'admin-elizandro',
-      officeId: 'avatix-admin',
-      name: 'Elizandro (AVATIX)',
-      oab: 'Admin SaaS',
-      email: ADMIN_EMAIL,
-      role: 'SuperAdmin',
-      twoFactorEnabled: true,
-      active: true,
-    },
-    passwordSalt: adminPass.salt,
-    passwordHashHex: adminPass.hashHex,
-    totpSecretEnc: encryptText(generateTotpSecret()),
-    passwordClaimed: Boolean(adminBootstrapPass),
-  });
-
-  const seededLawyers: LawyerProfile[] = [
-    {
-      id: 'lawyer-beatriz',
-      officeId: demoOffice1.id,
-      name: 'Dra. Beatriz Silva',
-      oab: 'OAB/SP 999.104 (Fictício)',
-      email: 'beatriz@silvarocha.ficticio.br',
-      role: 'Titular',
-      twoFactorEnabled: true,
-      active: true,
-    },
-    {
-      id: 'lawyer-lucas',
-      officeId: demoOffice1.id,
-      name: 'Dr. Lucas Rocha',
-      oab: 'OAB/SP 999.218 (Fictício)',
-      email: 'lucas@silvarocha.ficticio.br',
-      role: 'Associado(a)',
-      twoFactorEnabled: true,
-      active: true,
-    },
-    {
-      id: 'lawyer-camila',
-      officeId: isolatedOffice2.id,
-      name: 'Dra. Camila Nogueira',
-      oab: 'OAB/MG 998.412 (Fictício)',
-      email: 'camila@nogueira.ficticio.br',
-      role: 'Titular',
-      twoFactorEnabled: true,
-      active: true,
-    },
-  ];
-
-  for (const profile of seededLawyers) {
-    // Non-demo accounts do not use hardcoded passwords; seeded demo accounts only accessible via explicit demo sandbox
-    const demoInternalSecret = crypto.randomBytes(24).toString('hex');
-    const { salt, hashHex } = hashPassword(demoInternalSecret);
-    lawyerCredentials.set(profile.id, {
-      profile,
-      passwordSalt: salt,
-      passwordHashHex: hashHex,
-      totpSecretEnc: encryptText(generateTotpSecret()),
-      passwordClaimed: true,
-    });
-  }
-
-  // 1 fictional case in demo office (within 1-case demo allowance OR ready for testing!)
-  // Wait: let's keep demoOffice1 with 1 fictional case so quick-demo shows how a full case looks,
-  // while visitors who click "Testar grátis" register their own fresh office with 0 cases and can create 1 full case!
   const case1Narrative =
     'Doutora, fui mandado embora ontem da Transportadora Horizonte Express sem justa causa depois de 4 anos trabalhando como motorista. Eles falaram que vão pagar o acerto só mês que vem parcelado em 3 vezes e não querem dar a guia do seguro-desemprego agora. O RH marcou uma reunião para assinar uns papéis na sexta-feira agora e estou com medo de assinar errado.';
 
   const case1: LegalCase = {
     id: 'caso-ficticio-101',
-    officeId: demoOffice1.id,
+    officeId: demoOfficeId,
     clientName: 'Marcos Vinícius Ferreira (Fictício)',
     clientPhone: '(19) 99999-0101',
     clientEmail: 'marcos.ferreira@exemplo.ficticio.br',
@@ -363,8 +363,7 @@ function seedInitialData(): void {
         },
         {
           id: 'f-101-2',
-          description:
-            'Cliente informou aproximadamente 4 anos de trabalho como motorista.',
+          description: 'Cliente informou aproximadamente 4 anos de trabalho como motorista.',
           status: 'a_confirmar',
         },
         {
@@ -437,99 +436,10 @@ function seedInitialData(): void {
     encryptionTag: 'AES-256-GCM',
   };
 
-  const case4Narrative =
-    'Recebi uma notificação extrajudicial do condomínio cobrando multa de barulho de uma data em que eu estava viajando.';
-
-  const case4: LegalCase = {
-    id: 'caso-ficticio-201',
-    officeId: isolatedOffice2.id,
-    clientName: 'Rafael Tavares Duarte (Fictício)',
-    clientPhone: '(31) 99999-0404',
-    clientEmail: 'rafael.duarte@exemplo.ficticio.br',
-    clientDocumentMasked: '***.118.540-**',
-    consent: {
-      granted: true,
-      grantedAt: minutesAgoIso(240),
-      channel: 'WhatsApp',
-      purposeSummary: LGPD_TERM_CURRENT.purposeDefault,
-      recordedBy: 'Dra. Camila Nogueira',
-      termVersion: LGPD_TERM_CURRENT.version,
-      termDate: LGPD_TERM_CURRENT.date,
-    },
-    inputMode: 'texto',
-    originalNarrative: case4Narrative,
-    audioFileName: null,
-    transcriptText: null,
-    intakeSheet: {
-      area: 'Direito Cível',
-      urgencyLevel: 'media',
-      summary:
-        'Cliente recebeu notificação extrajudicial condominial por suposto barulho em data na qual afirma estar viajando.',
-      facts: [
-        {
-          id: 'f-201-1',
-          description: 'Cliente informou ter recebido notificação extrajudicial do condomínio cobrando multa de barulho.',
-          status: 'confirmado_relato',
-        },
-      ],
-      aiSuggestions: [
-        {
-          id: 's-201-1',
-          text: 'Solicitar cópia da notificação e eventual comprovante de viagem para conferência da data (sugestão a confirmar).',
-          category: 'prova_sugerida',
-        },
-      ],
-      urgencyPoints: [],
-      missingInfo: [
-        {
-          id: 'm-201-1',
-          label: 'Data da suposta infração e conteúdo integral da notificação (a confirmar)',
-          status: 'a_confirmar',
-        },
-      ],
-      requiredDocuments: [
-        {
-          id: 'd-201-1',
-          name: 'Notificação extrajudicial recebida (mencionada no relato)',
-          received: false,
-          fromNarrative: true,
-        },
-      ],
-      aiModelUsed: 'gemini-helium',
-      generatedAt: minutesAgoIso(235),
-    },
-    attachments: [],
-    review: {
-      reviewed: true,
-      reviewedAt: minutesAgoIso(200),
-      reviewedBy: 'Dra. Camila Nogueira',
-      reviewerOab: 'OAB/MG 998.412 (Fictício)',
-      notes: 'Caso isolado do escritório autônomo.',
-      checklist: {
-        factsChecked: true,
-        uncertaintiesHandled: true,
-        docsChecked: true,
-      },
-    },
-    status: 'revisado',
-    createdAt: minutesAgoIso(240),
-    updatedAt: minutesAgoIso(200),
-    encryptionTag: 'AES-256-GCM',
-  };
-
-  for (const c of [case1, case4]) {
-    const { originalNarrative, transcriptText, ...meta } = c;
-    storedCases.set(c.id, {
-      meta,
-      encryptedNarrative: encryptText(originalNarrative),
-      encryptedTranscript: transcriptText !== null ? encryptText(transcriptText) : null,
-    });
-  }
-
-  deadlines.set('prazo-101-1', {
+  const deadline1: ConfirmedDeadline = {
     id: 'prazo-101-1',
     caseId: case1.id,
-    officeId: demoOffice1.id,
+    officeId: demoOfficeId,
     title: 'Orientação prévia antes da reunião no RH (confirmado pelo advogado)',
     dueDate: relativeIsoDate(2),
     deadlineType: 'interno',
@@ -541,28 +451,11 @@ function seedInitialData(): void {
     confirmedAt: minutesAgoIso(85),
     completed: false,
     alertsAck: { days7: true, days3: false, days1: false },
-  });
+  };
 
-  deadlines.set('prazo-201-1', {
-    id: 'prazo-201-1',
-    caseId: case4.id,
-    officeId: isolatedOffice2.id,
-    title: 'Entrega de defesa administrativa junto ao condomínio',
-    dueDate: relativeIsoDate(3),
-    deadlineType: 'interno',
-    assignedToId: 'lawyer-camila',
-    assignedToName: 'Dra. Camila Nogueira',
-    emailNotify: true,
-    sourceNote: 'Conferido na notificação — confirmado pela advogada',
-    confirmedBy: 'Dra. Camila Nogueira',
-    confirmedAt: minutesAgoIso(195),
-    completed: false,
-    alertsAck: { days7: true, days3: false, days1: false },
-  });
-
-  accessLogs.push({
+  const log1: AccessLogEntry = {
     id: 'log-1',
-    officeId: demoOffice1.id,
+    officeId: demoOfficeId,
     userId: 'lawyer-beatriz',
     userName: 'Dra. Beatriz Silva',
     action: 'Cadastrou atendimento fictício de demonstração',
@@ -570,413 +463,314 @@ function seedInitialData(): void {
     targetId: case1.id,
     targetLabel: case1.clientName,
     timestamp: minutesAgoIso(95),
-  });
+  };
 
-  persistToDisk();
+  await db.runBatch([
+    {
+      type: 'set',
+      collection: COLLECTIONS.offices,
+      id: demoOffice.id,
+      data: demoOffice as unknown as Record<string, unknown>,
+    },
+    {
+      type: 'set',
+      collection: COLLECTIONS.users,
+      id: beatriz.id,
+      data: beatriz as unknown as Record<string, unknown>,
+    },
+    {
+      type: 'set',
+      collection: COLLECTIONS.users,
+      id: lucas.id,
+      data: lucas as unknown as Record<string, unknown>,
+    },
+    {
+      type: 'set',
+      collection: COLLECTIONS.cases,
+      id: case1.id,
+      data: encodeCaseDoc(case1) as unknown as Record<string, unknown>,
+    },
+    {
+      type: 'set',
+      collection: COLLECTIONS.consentRecords,
+      id: `consent-${case1.id}`,
+      data: buildConsentRecordFromCase(case1) as unknown as Record<string, unknown>,
+    },
+    {
+      type: 'set',
+      collection: COLLECTIONS.deadlines,
+      id: deadline1.id,
+      data: deadline1 as unknown as Record<string, unknown>,
+    },
+    {
+      type: 'set',
+      collection: COLLECTIONS.accessLogs,
+      id: log1.id,
+      data: log1 as unknown as Record<string, unknown>,
+    },
+  ]);
 }
 
-function loadFromDiskOrSeed(): void {
-  ensureDataDir();
-  if (!fs.existsSync(STORE_FILE)) {
-    seedInitialData();
+export async function resetDemoDataToDefault(): Promise<void> {
+  await seedDemoSandboxRecords();
+}
+
+// ---------- Offices, Users & Members ----------
+
+export async function getOfficeById(officeId: string): Promise<Office | null> {
+  if (!officeId) return null;
+  return getDb().getDoc<Office>(COLLECTIONS.offices, officeId);
+}
+
+export async function updateOffice(office: Office): Promise<void> {
+  await getDb().setDoc(COLLECTIONS.offices, office.id, office as unknown as Record<string, unknown>);
+}
+
+export async function getLawyerById(lawyerId: string): Promise<LawyerProfile | null> {
+  if (!lawyerId) return null;
+  const doc = await getDb().getDoc<StoredUserDoc>(COLLECTIONS.users, lawyerId);
+  return doc ? stripPrivateUserFields(doc) : null;
+}
+
+export async function getMembersByOffice(officeId: string): Promise<LawyerProfile[]> {
+  const rows = await getDb().queryDocs<StoredUserDoc>(COLLECTIONS.users, {
+    filters: [{ field: 'officeId', op: '==', value: officeId }],
+  });
+  return rows
+    .filter((u) => u.role !== 'SuperAdmin')
+    .map(stripPrivateUserFields)
+    .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+}
+
+// ---------- Cases & Consent Records (AES-256-GCM encrypted at rest) ----------
+
+export async function saveCaseEncrypted(c: LegalCase, isNew = false): Promise<void> {
+  const db = getDb();
+  const encoded = encodeCaseDoc(c);
+  if (isNew) {
+    const consentRecord = buildConsentRecordFromCase(c);
+    await db.runBatch([
+      {
+        type: 'set',
+        collection: COLLECTIONS.cases,
+        id: c.id,
+        data: encoded as unknown as Record<string, unknown>,
+      },
+      {
+        type: 'set',
+        collection: COLLECTIONS.consentRecords,
+        id: consentRecord.id,
+        data: consentRecord as unknown as Record<string, unknown>,
+      },
+    ]);
     return;
   }
-  try {
-    const raw = fs.readFileSync(STORE_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as PersistedSnapshot;
-    if (!parsed || parsed.version !== 3 || !Array.isArray(parsed.offices)) {
-      seedInitialData();
-      return;
-    }
-
-    officesMap.clear();
-    for (const o of parsed.offices) officesMap.set(o.id, o);
-
-    lawyerCredentials.clear();
-    for (const l of parsed.lawyers) lawyerCredentials.set(l.profile.id, l);
-
-    storedCases.clear();
-    for (const c of parsed.cases) {
-      decryptText(c.encryptedNarrative);
-      storedCases.set(c.meta.id, c);
-    }
-
-    deadlines.clear();
-    for (const d of parsed.deadlines) deadlines.set(d.id, d);
-
-    feeProposals.clear();
-    for (const p of parsed.feeProposals) feeProposals.set(p.id, p);
-
-    accessLogs.length = 0;
-    accessLogs.push(...(parsed.accessLogs ?? []));
-
-    purchaseOrders.clear();
-    for (const ord of parsed.purchaseOrders ?? []) purchaseOrders.set(ord.id, ord);
-
-    adminLogs.length = 0;
-    adminLogs.push(...(parsed.adminLogs ?? []));
-
-    activeSessions.clear();
-    for (const s of parsed.sessions ?? []) activeSessions.set(s.token, s);
-  } catch {
-    seedInitialData();
-  }
+  await db.setDoc(COLLECTIONS.cases, c.id, encoded as unknown as Record<string, unknown>);
 }
 
-export function resetDemoDataToDefault(): void {
-  seedInitialData();
-}
-
-export function getOfficeById(officeId: string): Office | null {
-  return officesMap.get(officeId) ?? null;
-}
-
-export function getLawyerById(lawyerId: string): LawyerProfile | null {
-  return lawyerCredentials.get(lawyerId)?.profile ?? null;
-}
-
-export function getMembersByOffice(officeId: string): LawyerProfile[] {
-  return Array.from(lawyerCredentials.values())
-    .map((c) => c.profile)
-    .filter((p) => p.officeId === officeId && p.role !== 'SuperAdmin');
-}
-
-export function saveCaseEncrypted(c: LegalCase): void {
-  const { originalNarrative, transcriptText, ...meta } = c;
-  storedCases.set(c.id, {
-    meta,
-    encryptedNarrative: encryptText(originalNarrative),
-    encryptedTranscript: transcriptText !== null ? encryptText(transcriptText) : null,
+export async function getCasesByOffice(officeId: string): Promise<LegalCase[]> {
+  const docs = await getDb().queryDocs<StoredLegalCaseDoc>(COLLECTIONS.cases, {
+    filters: [{ field: 'officeId', op: '==', value: officeId }],
+    orderBy: [{ field: 'updatedAt', direction: 'desc' }],
   });
-  persistToDisk();
+  return docs.map(decodeCaseDoc);
 }
 
-export function decryptCase(stored: StoredLegalCase): LegalCase {
-  return {
-    ...stored.meta,
-    attachments: stored.meta.attachments ?? [],
-    intakeSheet: {
-      ...stored.meta.intakeSheet,
-      aiSuggestions: stored.meta.intakeSheet.aiSuggestions ?? [],
-    },
-    originalNarrative: decryptText(stored.encryptedNarrative),
-    transcriptText: stored.encryptedTranscript ? decryptText(stored.encryptedTranscript) : null,
-  };
+export async function countCasesByOffice(officeId: string): Promise<number> {
+  return getDb().countDocs(COLLECTIONS.cases, [
+    { field: 'officeId', op: '==', value: officeId },
+  ]);
 }
 
-export function getCasesByOffice(officeId: string): LegalCase[] {
-  const result: LegalCase[] = [];
-  for (const stored of storedCases.values()) {
-    if (stored.meta.officeId === officeId) {
-      result.push(decryptCase(stored));
-    }
-  }
-  return result.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
+export async function getCaseByIdForOffice(
+  caseId: string,
+  officeId: string
+): Promise<LegalCase | null> {
+  const doc = await getDb().getDoc<StoredLegalCaseDoc>(COLLECTIONS.cases, caseId);
+  if (!doc || doc.officeId !== officeId) return null;
+  return decodeCaseDoc(doc);
 }
 
-export function countCasesByOffice(officeId: string): number {
-  let count = 0;
-  for (const stored of storedCases.values()) {
-    if (stored.meta.officeId === officeId) count++;
-  }
-  return count;
-}
+export async function deleteCaseForOffice(caseId: string, officeId: string): Promise<boolean> {
+  const db = getDb();
+  const doc = await db.getDoc<StoredLegalCaseDoc>(COLLECTIONS.cases, caseId);
+  if (!doc || doc.officeId !== officeId) return false;
 
-export function getCaseByIdForOffice(caseId: string, officeId: string): LegalCase | null {
-  const stored = storedCases.get(caseId);
-  if (!stored || stored.meta.officeId !== officeId) {
-    return null;
-  }
-  return decryptCase(stored);
-}
+  const officeDeadlines = await db.queryDocs<ConfirmedDeadline>(COLLECTIONS.deadlines, {
+    filters: [{ field: 'officeId', op: '==', value: officeId }],
+  });
+  const officeProposals = await db.queryDocs<FeeProposal>(COLLECTIONS.feeProposals, {
+    filters: [{ field: 'officeId', op: '==', value: officeId }],
+  });
 
-export function deleteCaseForOffice(caseId: string, officeId: string): boolean {
-  const stored = storedCases.get(caseId);
-  if (!stored || stored.meta.officeId !== officeId) {
-    return false;
-  }
-  storedCases.delete(caseId);
-  for (const [dlId, dl] of deadlines.entries()) {
-    if (dl.caseId === caseId && dl.officeId === officeId) {
-      deadlines.delete(dlId);
-    }
-  }
-  for (const [propId, prop] of feeProposals.entries()) {
-    if (prop.caseId === caseId && prop.officeId === officeId) {
-      feeProposals.delete(propId);
-    }
-  }
-  persistToDisk();
+  const ops = [
+    { type: 'delete' as const, collection: COLLECTIONS.cases, id: caseId },
+    { type: 'delete' as const, collection: COLLECTIONS.consentRecords, id: `consent-${caseId}` },
+    ...officeDeadlines
+      .filter((d) => d.caseId === caseId)
+      .map((d) => ({ type: 'delete' as const, collection: COLLECTIONS.deadlines, id: d.id })),
+    ...officeProposals
+      .filter((p) => p.caseId === caseId)
+      .map((p) => ({ type: 'delete' as const, collection: COLLECTIONS.feeProposals, id: p.id })),
+  ];
+
+  // Note: accessLogs are strictly preserved for LGPD audit trail
+  await db.runBatch(ops);
   return true;
 }
 
-export function getDeadlinesByOffice(officeId: string): ConfirmedDeadline[] {
-  return Array.from(deadlines.values())
-    .filter((d) => d.officeId === officeId)
-    .sort((a, b) => (a.dueDate > b.dueDate ? 1 : -1));
+export async function getConsentRecordsByOffice(officeId: string): Promise<ConsentRecord[]> {
+  return getDb().queryDocs<ConsentRecord>(COLLECTIONS.consentRecords, {
+    filters: [{ field: 'officeId', op: '==', value: officeId }],
+    orderBy: [{ field: 'grantedAt', direction: 'desc' }],
+  });
 }
 
-export function saveDeadline(dl: ConfirmedDeadline): void {
-  deadlines.set(dl.id, dl);
-  persistToDisk();
+// ---------- Deadlines ----------
+
+export async function getDeadlinesByOffice(officeId: string): Promise<ConfirmedDeadline[]> {
+  return getDb().queryDocs<ConfirmedDeadline>(COLLECTIONS.deadlines, {
+    filters: [{ field: 'officeId', op: '==', value: officeId }],
+    orderBy: [{ field: 'dueDate', direction: 'asc' }],
+  });
 }
 
-export function getDeadlineForOffice(id: string, officeId: string): ConfirmedDeadline | null {
-  const dl = deadlines.get(id);
+export async function saveDeadline(dl: ConfirmedDeadline): Promise<void> {
+  await getDb().setDoc(COLLECTIONS.deadlines, dl.id, dl as unknown as Record<string, unknown>);
+}
+
+export async function getDeadlineForOffice(
+  id: string,
+  officeId: string
+): Promise<ConfirmedDeadline | null> {
+  const dl = await getDb().getDoc<ConfirmedDeadline>(COLLECTIONS.deadlines, id);
   if (!dl || dl.officeId !== officeId) return null;
   return dl;
 }
 
-export function getProposalsByOffice(officeId: string): FeeProposal[] {
-  return Array.from(feeProposals.values())
-    .filter((p) => p.officeId === officeId)
-    .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+// ---------- Fee Proposals ----------
+
+export async function getProposalsByOffice(officeId: string): Promise<FeeProposal[]> {
+  return getDb().queryDocs<FeeProposal>(COLLECTIONS.feeProposals, {
+    filters: [{ field: 'officeId', op: '==', value: officeId }],
+    orderBy: [{ field: 'createdAt', direction: 'desc' }],
+  });
 }
 
-export function getProposalForOffice(id: string, officeId: string): FeeProposal | null {
-  const p = feeProposals.get(id);
+export async function getProposalForOffice(
+  id: string,
+  officeId: string
+): Promise<FeeProposal | null> {
+  const p = await getDb().getDoc<FeeProposal>(COLLECTIONS.feeProposals, id);
   if (!p || p.officeId !== officeId) return null;
   return p;
 }
 
-export function saveProposal(prop: FeeProposal): void {
-  feeProposals.set(prop.id, prop);
-  persistToDisk();
+export async function saveProposal(prop: FeeProposal): Promise<void> {
+  await getDb().setDoc(COLLECTIONS.feeProposals, prop.id, prop as unknown as Record<string, unknown>);
 }
 
-export function getAccessLogsByOffice(officeId: string): AccessLogEntry[] {
-  return accessLogs
-    .filter((l) => l.officeId === officeId)
-    .sort((a, b) => (a.timestamp < b.timestamp ? 1 : -1));
+// ---------- Access Logs (Audit Trail) ----------
+
+export async function getAccessLogsByOffice(officeId: string): Promise<AccessLogEntry[]> {
+  return getDb().queryDocs<AccessLogEntry>(COLLECTIONS.accessLogs, {
+    filters: [{ field: 'officeId', op: '==', value: officeId }],
+    orderBy: [{ field: 'timestamp', direction: 'desc' }],
+    limit: 200,
+  });
 }
 
-export function appendAccessLog(entry: Omit<AccessLogEntry, 'id' | 'timestamp'>): AccessLogEntry {
-  const latest = accessLogs[0];
-  if (
-    latest &&
-    latest.officeId === entry.officeId &&
-    latest.userId === entry.userId &&
-    latest.action === entry.action &&
-    latest.targetId === entry.targetId &&
-    Date.now() - new Date(latest.timestamp).getTime() < 10_000
-  ) {
-    return latest;
-  }
-
+export async function appendAccessLog(
+  entry: Omit<AccessLogEntry, 'id' | 'timestamp'>
+): Promise<AccessLogEntry> {
+  const db = getDb();
   const full: AccessLogEntry = {
     ...entry,
     id: `log-${crypto.randomUUID().slice(0, 8)}`,
     timestamp: new Date().toISOString(),
   };
-  accessLogs.unshift(full);
-  persistToDisk();
+  await db.setDoc(COLLECTIONS.accessLogs, full.id, full as unknown as Record<string, unknown>);
   return full;
 }
 
-// ---------- Admin Bootstrap & Auth ----------
+// ---------- Google Sign-In (Primary Auth — NO 2FA) ----------
 
-export function needsAdminBootstrap(): boolean {
-  if (process.env.ADMIN_BOOTSTRAP_PASSWORD?.trim()) return false;
-  const admin = lawyerCredentials.get('admin-elizandro');
-  return Boolean(admin && !admin.passwordClaimed);
-}
-
-export function claimAdminBootstrap(password: string): {
-  otpauthUri: string;
-  totpSecret: string;
-} | null {
-  if (!needsAdminBootstrap()) return null;
-  const admin = lawyerCredentials.get('admin-elizandro');
-  if (!admin) return null;
-
-  const { salt, hashHex } = hashPassword(password);
-  const totpSecret = generateTotpSecret();
-  admin.passwordSalt = salt;
-  admin.passwordHashHex = hashHex;
-  admin.totpSecretEnc = encryptText(totpSecret);
-  admin.passwordClaimed = true;
-  lawyerCredentials.set(admin.profile.id, admin);
-  persistToDisk();
-
-  return {
-    otpauthUri: buildOtpAuthUri(admin.profile.email, totpSecret),
-    totpSecret,
-  };
-}
-
-// ---------- Visitor Free Demo / Purchase Registration with Real TOTP 2FA ----------
-
-export function startOfficeRegistration(params: {
-  officeName: string;
-  lawyerName: string;
-  oab: string;
+export async function authenticateWithGoogle(params: {
   email: string;
-  ownerDocument: string;
-  password: string;
-  intendedFlow: 'demo' | 'purchase';
-}): { registrationId?: string; otpauthUri?: string; totpSecret?: string; error?: string } {
-  const normalizedEmail = params.email.trim().toLowerCase();
-  const duplicate = Array.from(lawyerCredentials.values()).find(
-    (c) => c.profile.email.toLowerCase() === normalizedEmail
-  );
-  if (duplicate) {
-    return { error: 'Já existe uma conta cadastrada com este e-mail.' };
-  }
-
-  const { salt, hashHex } = hashPassword(params.password);
-  const totpSecret = generateTotpSecret();
-  const registrationId = crypto.randomUUID();
-
-  pendingRegistrations.set(registrationId, {
-    registrationId,
-    officeName: params.officeName.trim(),
-    lawyerName: params.lawyerName.trim(),
-    oab: params.oab.trim() || 'OAB a informar',
-    email: normalizedEmail,
-    ownerDocument: params.ownerDocument.trim(),
-    passwordSalt: salt,
-    passwordHashHex: hashHex,
-    totpSecret,
-    intendedFlow: params.intendedFlow,
-    expiresAt: Date.now() + 15 * 60_000,
-  });
-
-  return {
-    registrationId,
-    otpauthUri: buildOtpAuthUri(normalizedEmail, totpSecret),
-    totpSecret,
-  };
-}
-
-export function completeOfficeRegistrationWithTotp(
-  registrationId: string,
-  totpCode: string
-): {
+  name: string;
+  uid: string;
+  emailVerified: boolean;
+  intendedFlow?: 'demo' | 'purchase';
+}): Promise<{
   session?: SessionRecord;
   lawyer?: LawyerProfile;
-  office?: Office;
+  office?: Office | null;
+  isNewAccount?: boolean;
   intendedFlow?: 'demo' | 'purchase';
   error?: string;
-} {
-  const pending = pendingRegistrations.get(registrationId);
-  if (!pending || Date.now() > pending.expiresAt) {
-    pendingRegistrations.delete(registrationId);
-    return { error: 'Cadastro expirado. Reinicie o processo.' };
+}> {
+  if (!params.emailVerified) {
+    return { error: 'Sua conta Google precisa ter o e-mail verificado para entrar.' };
   }
 
-  if (!verifyTotpCode(pending.totpSecret, totpCode)) {
-    return { error: 'Código do autenticador inválido. Confira o relógio do celular e tente novamente.' };
-  }
-
-  pendingRegistrations.delete(registrationId);
-
+  const normalizedEmail = params.email.trim().toLowerCase();
+  const db = getDb();
   const now = new Date().toISOString();
-  const officeId = `office-${crypto.randomUUID().slice(0, 8)}`;
-  const lawyerId = `lawyer-${crypto.randomUUID().slice(0, 8)}`;
 
-  const newOffice: Office = {
-    id: officeId,
-    name: pending.officeName,
-    ownerEmail: pending.email,
-    ownerDocument: pending.ownerDocument,
-    planLabel: 'Demonstração gratuita',
-    status: 'demo',
-    statusReason: 'Cadastro gratuito (1 atendimento completo incluído)',
-    demoCaseLimit: 1,
-    memberCount: 1,
-    city: 'Brasil',
-    pixKey: pending.email,
-    pixKeyType: 'E-mail',
-    pixBeneficiary: pending.officeName.slice(0, 25),
-    createdAt: now,
-    lastAccessAt: now,
-    paymentStatus: 'nenhum',
-    paidAt: null,
-    receiptCode: null,
-  };
-
-  const newLawyer: LawyerProfile = {
-    id: lawyerId,
-    officeId,
-    name: pending.lawyerName,
-    oab: pending.oab,
-    email: pending.email,
-    role: 'Titular',
-    twoFactorEnabled: true,
-    active: true,
-  };
-
-  officesMap.set(officeId, newOffice);
-  lawyerCredentials.set(lawyerId, {
-    profile: newLawyer,
-    passwordSalt: pending.passwordSalt,
-    passwordHashHex: pending.passwordHashHex,
-    totpSecretEnc: encryptText(pending.totpSecret),
-    passwordClaimed: true,
-  });
-
-  const token = crypto.randomBytes(32).toString('hex');
-  const session: SessionRecord = {
-    token,
-    userId: lawyerId,
-    officeId,
-    isDemoMode: true,
-    isAdmin: false,
-    createdAt: now,
-    twoFactorVerified: true,
-  };
-  activeSessions.set(token, session);
-
-  appendAccessLog({
-    officeId,
-    userId: lawyerId,
-    userName: newLawyer.name,
-    action: 'Cadastrou escritório em demonstração gratuita com 2FA TOTP configurada',
-    targetType: 'auth',
-    targetId: officeId,
-    targetLabel: newOffice.name,
-  });
-
-  persistToDisk();
-
-  return {
-    session,
-    lawyer: newLawyer,
-    office: newOffice,
-    intendedFlow: pending.intendedFlow,
-  };
-}
-
-// ---------- Standard Login (Real TOTP 2FA — NEVER exposes code on screen) ----------
-
-export function authenticateByEmailAndPassword(
-  email: string,
-  password: string
-): {
-  challengeId?: string;
-  lawyer?: LawyerProfile;
-  office?: Office | null;
-  isAdmin?: boolean;
-  error?: string;
-} {
-  const normalizedEmail = email.trim().toLowerCase();
-  const entry = Array.from(lawyerCredentials.values()).find(
-    (item) => item.profile.email.toLowerCase() === normalizedEmail
-  );
-  if (!entry || !entry.profile.active) {
-    return { error: 'E-mail ou senha inválidos, ou usuário desativado.' };
-  }
-  if (!entry.passwordClaimed) {
-    return { error: 'A conta administrativa ainda não definiu senha inicial.' };
-  }
-  if (!checkPassword(password, entry.passwordSalt, entry.passwordHashHex)) {
-    return { error: 'E-mail ou senha inválidos.' };
+  // Admin AVATIX (comercial@avatix.com.br) enters Admin panel directly
+  if (normalizedEmail === ADMIN_EMAIL) {
+    let adminDoc = await findUserDocByEmail(ADMIN_EMAIL);
+    if (!adminDoc) {
+      adminDoc = {
+        id: 'admin-elizandro',
+        officeId: 'avatix-admin',
+        name: params.name.trim() || 'Elizandro (AVATIX)',
+        oab: 'Admin SaaS',
+        email: ADMIN_EMAIL,
+        role: 'SuperAdmin',
+        twoFactorEnabled: false,
+        active: true,
+        authProvider: 'google',
+        googleUid: params.uid,
+        createdAt: now,
+        updatedAt: now,
+        passwordSalt: '',
+        passwordHashHex: '',
+        passwordClaimed: false,
+      };
+    } else {
+      adminDoc = {
+        ...adminDoc,
+        role: 'SuperAdmin',
+        active: true,
+        authProvider: 'google',
+        googleUid: params.uid,
+        updatedAt: now,
+      };
+    }
+    await db.setDoc(COLLECTIONS.users, adminDoc.id, adminDoc as unknown as Record<string, unknown>);
+    const session = await createSessionDoc({
+      userId: adminDoc.id,
+      officeId: 'avatix-admin',
+      isDemoMode: false,
+      isAdmin: true,
+      authProvider: 'google',
+    });
+    return {
+      session,
+      lawyer: stripPrivateUserFields(adminDoc),
+      office: null,
+      isNewAccount: false,
+    };
   }
 
-  const isAdmin = entry.profile.role === 'SuperAdmin';
-  let office: Office | null = null;
-  if (!isAdmin) {
-    office = getOfficeById(entry.profile.officeId);
+  // Existing user (demo or paid) -> preserve all data & check if blocked
+  const existingUser = await findUserDocByEmail(normalizedEmail);
+  if (existingUser) {
+    if (!existingUser.active) {
+      return { error: 'Usuário desativado pelo titular do escritório.' };
+    }
+    const office = await getOfficeById(existingUser.officeId);
     if (!office) {
       return { error: 'Escritório vinculado não encontrado.' };
     }
@@ -985,285 +779,545 @@ export function authenticateByEmailAndPassword(
         error: `Acesso do escritório bloqueado: ${office.statusReason || 'entre em contato com comercial@avatix.com.br'}.`,
       };
     }
+
+    const updatedUser: StoredUserDoc = {
+      ...existingUser,
+      googleUid: existingUser.googleUid || params.uid,
+      authProvider: existingUser.authProvider || 'google',
+      twoFactorEnabled: false,
+      updatedAt: now,
+    };
+    const updatedOffice: Office = {
+      ...office,
+      lastAccessAt: now,
+    };
+    await db.runBatch([
+      {
+        type: 'set',
+        collection: COLLECTIONS.users,
+        id: updatedUser.id,
+        data: updatedUser as unknown as Record<string, unknown>,
+      },
+      {
+        type: 'set',
+        collection: COLLECTIONS.offices,
+        id: updatedOffice.id,
+        data: updatedOffice as unknown as Record<string, unknown>,
+      },
+    ]);
+
+    const session = await createSessionDoc({
+      userId: updatedUser.id,
+      officeId: updatedOffice.id,
+      isDemoMode: updatedOffice.status === 'demo',
+      isAdmin: false,
+      authProvider: 'google',
+    });
+
+    await appendAccessLog({
+      officeId: updatedOffice.id,
+      userId: updatedUser.id,
+      userName: updatedUser.name,
+      action: 'Entrou no sistema com Google',
+      targetType: 'auth',
+      targetId: updatedOffice.id,
+      targetLabel: updatedOffice.name,
+    });
+
+    return {
+      session,
+      lawyer: stripPrivateUserFields(updatedUser),
+      office: updatedOffice,
+      isNewAccount: false,
+      intendedFlow: params.intendedFlow,
+    };
   }
 
-  const challengeId = crypto.randomUUID();
-  pendingChallenges.set(challengeId, {
-    challengeId,
-    userId: entry.profile.id,
-    officeId: entry.profile.officeId,
-    isAdmin,
-    expiresAt: Date.now() + 5 * 60_000,
+  // New Google account -> creates isolated demo office (1 complete case limit)
+  const officeId = `office-${crypto.randomUUID().slice(0, 8)}`;
+  const lawyerId = `lawyer-${crypto.randomUUID().slice(0, 8)}`;
+  const displayName = params.name.trim() || normalizedEmail.split('@')[0];
+  const officeName = `Escritório ${displayName}`;
+
+  const newOffice: Office = {
+    id: officeId,
+    name: officeName,
+    ownerEmail: normalizedEmail,
+    ownerDocument: '',
+    planLabel: 'Demonstração gratuita',
+    status: 'demo',
+    statusReason: 'Cadastro gratuito via Google (1 atendimento completo incluído)',
+    demoCaseLimit: 1,
+    memberCount: 1,
+    city: 'Brasil',
+    pixKey: normalizedEmail,
+    pixKeyType: 'E-mail',
+    pixBeneficiary: officeName.slice(0, 25),
+    createdAt: now,
+    lastAccessAt: now,
+    paymentStatus: 'nenhum',
+    paidAt: null,
+    receiptCode: null,
+  };
+
+  const newUser: StoredUserDoc = {
+    id: lawyerId,
+    officeId,
+    name: displayName,
+    oab: 'OAB a informar',
+    email: normalizedEmail,
+    role: 'Titular',
+    twoFactorEnabled: false,
+    active: true,
+    authProvider: 'google',
+    googleUid: params.uid,
+    createdAt: now,
+    updatedAt: now,
+    passwordSalt: '',
+    passwordHashHex: '',
+    passwordClaimed: false,
+  };
+
+  await db.runBatch([
+    {
+      type: 'set',
+      collection: COLLECTIONS.offices,
+      id: officeId,
+      data: newOffice as unknown as Record<string, unknown>,
+    },
+    {
+      type: 'set',
+      collection: COLLECTIONS.users,
+      id: lawyerId,
+      data: newUser as unknown as Record<string, unknown>,
+    },
+  ]);
+
+  const session = await createSessionDoc({
+    userId: lawyerId,
+    officeId,
+    isDemoMode: true,
+    isAdmin: false,
+    authProvider: 'google',
+  });
+
+  await appendAccessLog({
+    officeId,
+    userId: lawyerId,
+    userName: newUser.name,
+    action: 'Criou escritório em demonstração gratuita com Google',
+    targetType: 'auth',
+    targetId: officeId,
+    targetLabel: newOffice.name,
   });
 
   return {
-    challengeId,
-    lawyer: entry.profile,
-    office,
-    isAdmin,
+    session,
+    lawyer: stripPrivateUserFields(newUser),
+    office: newOffice,
+    isNewAccount: true,
+    intendedFlow: params.intendedFlow,
   };
 }
 
-export function verifyTwoFactorChallenge(
-  challengeId: string,
-  code: string
-): {
+// ---------- Direct Email/Password Login & Registration (NO 2FA) ----------
+
+export async function registerOfficeDirect(params: {
+  officeName: string;
+  lawyerName: string;
+  oab: string;
+  email: string;
+  ownerDocument: string;
+  password: string;
+  intendedFlow: 'demo' | 'purchase';
+}): Promise<{
+  session?: SessionRecord;
+  lawyer?: LawyerProfile;
+  office?: Office;
+  intendedFlow?: 'demo' | 'purchase';
+  error?: string;
+}> {
+  const normalizedEmail = params.email.trim().toLowerCase();
+  if (normalizedEmail === ADMIN_EMAIL) {
+    return { error: 'A conta administrativa deve entrar com Google.' };
+  }
+  const duplicate = await findUserDocByEmail(normalizedEmail);
+  if (duplicate) {
+    return { error: 'Já existe uma conta cadastrada com este e-mail.' };
+  }
+
+  const now = new Date().toISOString();
+  const officeId = `office-${crypto.randomUUID().slice(0, 8)}`;
+  const lawyerId = `lawyer-${crypto.randomUUID().slice(0, 8)}`;
+  const { salt, hashHex } = hashPassword(params.password);
+
+  const newOffice: Office = {
+    id: officeId,
+    name: params.officeName.trim(),
+    ownerEmail: normalizedEmail,
+    ownerDocument: params.ownerDocument.trim(),
+    planLabel: 'Demonstração gratuita',
+    status: 'demo',
+    statusReason: 'Cadastro gratuito (1 atendimento completo incluído)',
+    demoCaseLimit: 1,
+    memberCount: 1,
+    city: 'Brasil',
+    pixKey: normalizedEmail,
+    pixKeyType: 'E-mail',
+    pixBeneficiary: params.officeName.trim().slice(0, 25),
+    createdAt: now,
+    lastAccessAt: now,
+    paymentStatus: 'nenhum',
+    paidAt: null,
+    receiptCode: null,
+  };
+
+  const newUser: StoredUserDoc = {
+    id: lawyerId,
+    officeId,
+    name: params.lawyerName.trim(),
+    oab: params.oab.trim() || 'OAB a informar',
+    email: normalizedEmail,
+    role: 'Titular',
+    twoFactorEnabled: false,
+    active: true,
+    authProvider: 'password',
+    googleUid: null,
+    createdAt: now,
+    updatedAt: now,
+    passwordSalt: salt,
+    passwordHashHex: hashHex,
+    passwordClaimed: true,
+  };
+
+  await getDb().runBatch([
+    {
+      type: 'set',
+      collection: COLLECTIONS.offices,
+      id: officeId,
+      data: newOffice as unknown as Record<string, unknown>,
+    },
+    {
+      type: 'set',
+      collection: COLLECTIONS.users,
+      id: lawyerId,
+      data: newUser as unknown as Record<string, unknown>,
+    },
+  ]);
+
+  const session = await createSessionDoc({
+    userId: lawyerId,
+    officeId,
+    isDemoMode: true,
+    isAdmin: false,
+    authProvider: 'password',
+  });
+
+  await appendAccessLog({
+    officeId,
+    userId: lawyerId,
+    userName: newUser.name,
+    action: 'Cadastrou escritório em demonstração gratuita',
+    targetType: 'auth',
+    targetId: officeId,
+    targetLabel: newOffice.name,
+  });
+
+  return {
+    session,
+    lawyer: stripPrivateUserFields(newUser),
+    office: newOffice,
+    intendedFlow: params.intendedFlow,
+  };
+}
+
+export async function authenticateByEmailAndPasswordDirect(
+  email: string,
+  password: string
+): Promise<{
   session?: SessionRecord;
   lawyer?: LawyerProfile;
   office?: Office | null;
   error?: string;
-} {
-  const challenge = pendingChallenges.get(challengeId);
-  if (!challenge || Date.now() > challenge.expiresAt) {
-    pendingChallenges.delete(challengeId);
-    return { error: 'Sessão de verificação expirada. Faça login novamente.' };
+}> {
+  const normalizedEmail = email.trim().toLowerCase();
+  const entry = await findUserDocByEmail(normalizedEmail);
+  if (!entry || !entry.active) {
+    return { error: 'E-mail ou senha inválidos, ou usuário desativado.' };
+  }
+  if (!entry.passwordClaimed || !entry.passwordHashHex) {
+    return {
+      error:
+        'Esta conta foi criada com Google. Clique em "Entrar com Google" acima para acessar.',
+    };
+  }
+  if (!checkPassword(password, entry.passwordSalt, entry.passwordHashHex)) {
+    return { error: 'E-mail ou senha inválidos.' };
   }
 
-  const cred = lawyerCredentials.get(challenge.userId);
-  if (!cred) {
-    return { error: 'Usuário não encontrado.' };
+  const isAdmin = entry.role === 'SuperAdmin';
+  let office: Office | null = null;
+  const now = new Date().toISOString();
+
+  if (!isAdmin) {
+    office = await getOfficeById(entry.officeId);
+    if (!office) {
+      return { error: 'Escritório vinculado não encontrado.' };
+    }
+    if (office.status === 'bloqueado') {
+      return {
+        error: `Acesso do escritório bloqueado: ${office.statusReason || 'entre em contato com comercial@avatix.com.br'}.`,
+      };
+    }
+    office = { ...office, lastAccessAt: now };
+    await updateOffice(office);
   }
 
-  const totpSecret = decryptText(cred.totpSecretEnc);
-  if (!verifyTotpCode(totpSecret, code)) {
-    return { error: 'Código 2FA inválido. Confira o aplicativo autenticador.' };
-  }
-
-  pendingChallenges.delete(challengeId);
-
-  const office = challenge.isAdmin ? null : getOfficeById(challenge.officeId);
-  if (office) {
-    office.lastAccessAt = new Date().toISOString();
-    officesMap.set(office.id, office);
-  }
-
-  const token = crypto.randomBytes(32).toString('hex');
-  const session: SessionRecord = {
-    token,
-    userId: cred.profile.id,
-    officeId: challenge.officeId,
+  const session = await createSessionDoc({
+    userId: entry.id,
+    officeId: entry.officeId,
     isDemoMode: office?.status === 'demo',
-    isAdmin: challenge.isAdmin,
-    createdAt: new Date().toISOString(),
-    twoFactorVerified: true,
-  };
-  activeSessions.set(token, session);
-  persistToDisk();
+    isAdmin,
+    authProvider: 'password',
+  });
+
+  if (!isAdmin && office) {
+    await appendAccessLog({
+      officeId: office.id,
+      userId: entry.id,
+      userName: entry.name,
+      action: 'Entrou no sistema com e-mail e senha',
+      targetType: 'auth',
+      targetId: office.id,
+      targetLabel: office.name,
+    });
+  }
 
   return {
     session,
-    lawyer: cred.profile,
+    lawyer: stripPrivateUserFields(entry),
     office,
   };
 }
 
-// Direct Sandbox Demo Entry (NO 2FA code displayed anywhere!)
-export function createDirectDemoSession(): {
+// ---------- Direct Sandbox Demo Entry (NO 2FA, fictional data only) ----------
+
+export async function createDirectDemoSession(): Promise<{
   session: SessionRecord;
   lawyer: LawyerProfile;
   office: Office;
-} | null {
-  const cred = lawyerCredentials.get('lawyer-beatriz');
-  const office = getOfficeById('office-silva-rocha');
-  if (!cred || !office) return null;
+}> {
+  const { office, lawyer } = await ensureSeededDemoOffice();
+  const updatedOffice: Office = {
+    ...office,
+    lastAccessAt: new Date().toISOString(),
+  };
+  await updateOffice(updatedOffice);
 
-  office.lastAccessAt = new Date().toISOString();
-  officesMap.set(office.id, office);
-
-  const token = crypto.randomBytes(32).toString('hex');
-  const session: SessionRecord = {
-    token,
-    userId: cred.profile.id,
-    officeId: office.id,
+  const session = await createSessionDoc({
+    userId: lawyer.id,
+    officeId: updatedOffice.id,
     isDemoMode: true,
     isAdmin: false,
-    createdAt: new Date().toISOString(),
-    twoFactorVerified: true,
-  };
-  activeSessions.set(token, session);
-  persistToDisk();
+    authProvider: 'demo',
+  });
 
-  return { session, lawyer: cred.profile, office };
+  return { session, lawyer, office: updatedOffice };
 }
 
-export function requestPasswordReset(email: string): boolean {
+// ---------- Password Reset (Persisted in Firestore) ----------
+
+export async function requestPasswordReset(email: string): Promise<boolean> {
   const normalized = email.trim().toLowerCase();
-  const entry = Array.from(lawyerCredentials.values()).find(
-    (c) => c.profile.email.toLowerCase() === normalized && c.profile.active
-  );
-  if (!entry) return false;
+  const entry = await findUserDocByEmail(normalized);
+  if (!entry || !entry.active || !entry.passwordClaimed) return false;
+
   const code = String(crypto.randomInt(100000, 999999));
-  pendingResets.set(normalized, {
+  const docId = sha256Hex(normalized);
+  const resetDoc: StoredPasswordResetDoc = {
     email: normalized,
-    code,
+    codeHash: sha256Hex(code),
     expiresAt: Date.now() + 10 * 60_000,
-  });
+    createdAt: new Date().toISOString(),
+  };
+  await getDb().setDoc(
+    COLLECTIONS.passwordResets,
+    docId,
+    resetDoc as unknown as Record<string, unknown>
+  );
   // Server log only — never returned in API response
   console.log(`[Recuperação de senha] Código gerado para ${normalized}: ${code}`);
   return true;
 }
 
-export function confirmPasswordReset(
+export async function confirmPasswordReset(
   email: string,
   code: string,
   newPassword: string
-): boolean {
+): Promise<boolean> {
+  const db = getDb();
   const normalized = email.trim().toLowerCase();
-  const pending = pendingResets.get(normalized);
+  const docId = sha256Hex(normalized);
+  const pending = await db.getDoc<StoredPasswordResetDoc>(COLLECTIONS.passwordResets, docId);
   if (!pending || Date.now() > pending.expiresAt) {
-    pendingResets.delete(normalized);
-    return false;
-  }
-  const cleanCode = code.trim();
-  if (cleanCode.length !== pending.code.length) return false;
-  if (!crypto.timingSafeEqual(Buffer.from(cleanCode), Buffer.from(pending.code))) {
+    await db.deleteDoc(COLLECTIONS.passwordResets, docId);
     return false;
   }
 
-  const cred = Array.from(lawyerCredentials.values()).find(
-    (c) => c.profile.email.toLowerCase() === normalized
-  );
-  if (!cred) return false;
+  const candidateHash = sha256Hex(code.trim());
+  const a = Buffer.from(candidateHash, 'hex');
+  const b = Buffer.from(pending.codeHash, 'hex');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return false;
+  }
+
+  const entry = await findUserDocByEmail(normalized);
+  if (!entry) return false;
 
   const { salt, hashHex } = hashPassword(newPassword);
-  cred.passwordSalt = salt;
-  cred.passwordHashHex = hashHex;
-  cred.passwordClaimed = true;
-  lawyerCredentials.set(cred.profile.id, cred);
-  pendingResets.delete(normalized);
-  persistToDisk();
+  const updated: StoredUserDoc = {
+    ...entry,
+    passwordSalt: salt,
+    passwordHashHex: hashHex,
+    passwordClaimed: true,
+    updatedAt: new Date().toISOString(),
+  };
+  await db.setDoc(COLLECTIONS.users, updated.id, updated as unknown as Record<string, unknown>);
+  await db.deleteDoc(COLLECTIONS.passwordResets, docId);
 
-  if (cred.profile.role !== 'SuperAdmin') {
-    appendAccessLog({
-      officeId: cred.profile.officeId,
-      userId: cred.profile.id,
-      userName: cred.profile.name,
+  if (updated.role !== 'SuperAdmin') {
+    await appendAccessLog({
+      officeId: updated.officeId,
+      userId: updated.id,
+      userName: updated.name,
       action: 'Redefiniu a própria senha de acesso',
       targetType: 'auth',
-      targetId: cred.profile.id,
-      targetLabel: cred.profile.name,
+      targetId: updated.id,
+      targetLabel: updated.name,
     });
   }
-
   return true;
 }
 
-export function addTeamMemberToOffice(params: {
+// ---------- Team Management (NO 2FA / TOTP) ----------
+
+export async function addTeamMemberToOffice(params: {
   officeId: string;
   name: string;
   oab: string;
   email: string;
   role: 'Titular' | 'Associado(a)';
   password: string;
-}): { member?: LawyerProfile; otpauthUri?: string; totpSecret?: string; error?: string } {
-  const currentMembers = getMembersByOffice(params.officeId);
+}): Promise<{ member?: LawyerProfile; error?: string }> {
+  const currentMembers = await getMembersByOffice(params.officeId);
   if (currentMembers.length >= 5) {
     return { error: 'Limite de 5 usuários por escritório atingido neste plano.' };
   }
 
   const normalizedEmail = params.email.trim().toLowerCase();
-  const duplicate = Array.from(lawyerCredentials.values()).find(
-    (c) => c.profile.email.toLowerCase() === normalizedEmail
-  );
+  const duplicate = await findUserDocByEmail(normalizedEmail);
   if (duplicate) {
     return { error: 'Já existe um usuário cadastrado com este e-mail.' };
   }
 
-  const profile: LawyerProfile = {
+  const now = new Date().toISOString();
+  const { salt, hashHex } = hashPassword(params.password);
+  const userDoc: StoredUserDoc = {
     id: `lawyer-${crypto.randomUUID().slice(0, 8)}`,
     officeId: params.officeId,
     name: params.name.trim(),
     oab: params.oab.trim() || 'OAB a informar',
     email: normalizedEmail,
     role: params.role,
-    twoFactorEnabled: true,
+    twoFactorEnabled: false,
     active: true,
-  };
-  const { salt, hashHex } = hashPassword(params.password);
-  const totpSecret = generateTotpSecret();
-  lawyerCredentials.set(profile.id, {
-    profile,
+    authProvider: 'password',
+    googleUid: null,
+    createdAt: now,
+    updatedAt: now,
     passwordSalt: salt,
     passwordHashHex: hashHex,
-    totpSecretEnc: encryptText(totpSecret),
     passwordClaimed: true,
-  });
+  };
 
-  const office = getOfficeById(params.officeId);
+  await getDb().setDoc(COLLECTIONS.users, userDoc.id, userDoc as unknown as Record<string, unknown>);
+
+  const office = await getOfficeById(params.officeId);
   if (office) {
-    office.memberCount = currentMembers.length + 1;
-    officesMap.set(office.id, office);
+    await updateOffice({ ...office, memberCount: currentMembers.length + 1 });
   }
 
-  persistToDisk();
-  return {
-    member: profile,
-    otpauthUri: buildOtpAuthUri(normalizedEmail, totpSecret),
-    totpSecret,
-  };
+  return { member: stripPrivateUserFields(userDoc) };
 }
 
-export function updateTeamMemberInOffice(params: {
+export async function updateTeamMemberInOffice(params: {
   officeId: string;
   memberId: string;
   role?: 'Titular' | 'Associado(a)';
   active?: boolean;
-}): LawyerProfile | null {
-  const cred = lawyerCredentials.get(params.memberId);
-  if (!cred || cred.profile.officeId !== params.officeId || cred.profile.role === 'SuperAdmin') {
+}): Promise<LawyerProfile | null> {
+  const doc = await getDb().getDoc<StoredUserDoc>(COLLECTIONS.users, params.memberId);
+  if (!doc || doc.officeId !== params.officeId || doc.role === 'SuperAdmin') {
     return null;
   }
 
-  if (params.role === 'Titular' || params.role === 'Associado(a)') {
-    cred.profile.role = params.role;
-  }
-  if (typeof params.active === 'boolean') {
-    cred.profile.active = params.active;
-  }
-  lawyerCredentials.set(params.memberId, cred);
-  persistToDisk();
-  return cred.profile;
+  const updated: StoredUserDoc = {
+    ...doc,
+    role:
+      params.role === 'Titular' || params.role === 'Associado(a)' ? params.role : doc.role,
+    active: typeof params.active === 'boolean' ? params.active : doc.active,
+    updatedAt: new Date().toISOString(),
+  };
+  await getDb().setDoc(COLLECTIONS.users, updated.id, updated as unknown as Record<string, unknown>);
+  return stripPrivateUserFields(updated);
 }
 
 // ---------- Billing & Asaas Orders (Idempotent Activation) ----------
 
-export function getLatestOrderByOffice(officeId: string): PurchaseOrder | null {
-  const list = Array.from(purchaseOrders.values())
-    .filter((o) => o.officeId === officeId)
-    .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+export async function getLatestOrderByOffice(officeId: string): Promise<PurchaseOrder | null> {
+  const list = await getDb().queryDocs<PurchaseOrder>(COLLECTIONS.payments, {
+    filters: [{ field: 'officeId', op: '==', value: officeId }],
+    orderBy: [{ field: 'createdAt', direction: 'desc' }],
+    limit: 1,
+  });
   return list[0] ?? null;
 }
 
-export function getPendingOrderByOffice(officeId: string): PurchaseOrder | null {
-  return (
-    Array.from(purchaseOrders.values()).find(
-      (o) => o.officeId === officeId && o.status === 'pendente'
-    ) ?? null
-  );
+export async function getPendingOrderByOffice(officeId: string): Promise<PurchaseOrder | null> {
+  const list = await getDb().queryDocs<PurchaseOrder>(COLLECTIONS.payments, {
+    filters: [
+      { field: 'officeId', op: '==', value: officeId },
+      { field: 'status', op: '==', value: 'pendente' },
+    ],
+    limit: 1,
+  });
+  return list[0] ?? null;
 }
 
-export function savePurchaseOrder(order: PurchaseOrder): void {
-  purchaseOrders.set(order.id, order);
-  persistToDisk();
+export async function savePurchaseOrder(order: PurchaseOrder): Promise<void> {
+  await getDb().setDoc(COLLECTIONS.payments, order.id, order as unknown as Record<string, unknown>);
 }
 
-export function findOrderByAsaasPaymentId(asaasPaymentId: string): PurchaseOrder | null {
-  for (const ord of purchaseOrders.values()) {
-    if (ord.asaasPaymentId === asaasPaymentId) return ord;
-  }
-  return null;
+export async function findOrderByAsaasPaymentId(
+  asaasPaymentId: string
+): Promise<PurchaseOrder | null> {
+  const list = await getDb().queryDocs<PurchaseOrder>(COLLECTIONS.payments, {
+    filters: [{ field: 'asaasPaymentId', op: '==', value: asaasPaymentId }],
+    limit: 1,
+  });
+  return list[0] ?? null;
 }
 
-export function activateOfficeFromOrderIdempotent(params: {
+export async function activateOfficeFromOrderIdempotent(params: {
   asaasPaymentId: string;
   eventId: string;
-}): {
+}): Promise<{
   processed: boolean;
   alreadyPaid: boolean;
   office: Office | null;
   order: PurchaseOrder | null;
-} {
-  const order = findOrderByAsaasPaymentId(params.asaasPaymentId);
+}> {
+  const order = await findOrderByAsaasPaymentId(params.asaasPaymentId);
   if (!order) {
     return { processed: false, alreadyPaid: false, office: null, order: null };
   }
@@ -1272,80 +1326,121 @@ export function activateOfficeFromOrderIdempotent(params: {
     return {
       processed: true,
       alreadyPaid: true,
-      office: getOfficeById(order.officeId),
+      office: await getOfficeById(order.officeId),
       order,
     };
   }
 
+  const db = getDb();
   const now = new Date().toISOString();
   const receiptCode = order.receiptCode || `REC-${order.id.slice(-6).toUpperCase()}`;
 
-  order.status = 'pago';
-  order.paidAt = now;
-  order.receiptCode = receiptCode;
-  order.confirmationEmailSentAt = now;
-  order.processedEventIds.push(params.eventId);
-  purchaseOrders.set(order.id, order);
+  const updatedOrder: PurchaseOrder = {
+    ...order,
+    status: 'pago',
+    paidAt: now,
+    receiptCode,
+    confirmationEmailSentAt: now,
+    processedEventIds: [...order.processedEventIds, params.eventId],
+  };
 
-  const office = getOfficeById(order.officeId);
+  const office = await getOfficeById(order.officeId);
+  let updatedOffice: Office | null = null;
+
+  const ops: Array<{
+    type: 'set';
+    collection: string;
+    id: string;
+    data: Record<string, unknown>;
+    merge?: boolean;
+  }> = [
+    {
+      type: 'set',
+      collection: COLLECTIONS.payments,
+      id: updatedOrder.id,
+      data: updatedOrder as unknown as Record<string, unknown>,
+    },
+  ];
+
   if (office) {
-    office.status = 'ativo';
-    office.planLabel = 'Licença definitiva (R$ 400)';
-    office.statusReason = 'Pagamento único confirmado via Asaas';
-    office.demoCaseLimit = -1;
-    office.paymentStatus = 'pago';
-    office.paidAt = now;
-    office.receiptCode = receiptCode;
-    officesMap.set(office.id, office);
+    updatedOffice = {
+      ...office,
+      status: 'ativo',
+      planLabel: 'Licença definitiva (R$ 400)',
+      statusReason: 'Pagamento único confirmado via Asaas',
+      demoCaseLimit: -1,
+      paymentStatus: 'pago',
+      paidAt: now,
+      receiptCode,
+    };
+    ops.push({
+      type: 'set',
+      collection: COLLECTIONS.offices,
+      id: updatedOffice.id,
+      data: updatedOffice as unknown as Record<string, unknown>,
+    });
 
-    // Update all active sessions for this office so user immediately stops seeing demo mode
-    for (const [tok, sess] of activeSessions.entries()) {
-      if (sess.officeId === office.id) {
-        activeSessions.set(tok, { ...sess, isDemoMode: false });
-      }
+    const officeSessions = await db.queryDocs<StoredSessionDoc>(COLLECTIONS.sessions, {
+      filters: [{ field: 'officeId', op: '==', value: updatedOffice.id }],
+    });
+    for (const sess of officeSessions) {
+      ops.push({
+        type: 'set',
+        collection: COLLECTIONS.sessions,
+        id: sess.tokenHash,
+        data: { isDemoMode: false },
+        merge: true,
+      });
     }
+  }
 
-    appendAccessLog({
-      officeId: office.id,
+  await db.runBatch(ops);
+
+  if (updatedOffice) {
+    await appendAccessLog({
+      officeId: updatedOffice.id,
       userId: 'sistema-asaas',
       userName: 'Sistema de Cobrança (Asaas)',
-      action: `Licença definitiva liberada automaticamente (Recibo ${receiptCode}) — e-mail de confirmação registrado para ${office.ownerEmail}`,
+      action: `Licença definitiva liberada automaticamente (Recibo ${receiptCode}) — e-mail de confirmação registrado para ${updatedOffice.ownerEmail}`,
       targetType: 'billing',
-      targetId: order.id,
-      targetLabel: office.name,
+      targetId: updatedOrder.id,
+      targetLabel: updatedOffice.name,
     });
   }
 
-  persistToDisk();
-  return { processed: true, alreadyPaid: false, office, order };
+  return {
+    processed: true,
+    alreadyPaid: false,
+    office: updatedOffice,
+    order: updatedOrder,
+  };
 }
 
-export function markOrderFailedFromWebhook(params: {
+export async function markOrderFailedFromWebhook(params: {
   asaasPaymentId: string;
   eventId: string;
   eventName: string;
-}): void {
-  const order = findOrderByAsaasPaymentId(params.asaasPaymentId);
+}): Promise<void> {
+  const order = await findOrderByAsaasPaymentId(params.asaasPaymentId);
   if (!order) return;
   if (order.processedEventIds.includes(params.eventId)) return;
 
-  order.processedEventIds.push(params.eventId);
-  if (order.status !== 'pago') {
-    order.status = 'falhou';
-  }
-  purchaseOrders.set(order.id, order);
+  const updatedOrder: PurchaseOrder = {
+    ...order,
+    status: order.status === 'pago' ? 'pago' : 'falhou',
+    processedEventIds: [...order.processedEventIds, params.eventId],
+  };
+  await savePurchaseOrder(updatedOrder);
 
-  const office = getOfficeById(order.officeId);
+  const office = await getOfficeById(order.officeId);
   if (office && office.status !== 'ativo') {
-    office.paymentStatus = 'falhou';
-    officesMap.set(office.id, office);
+    await updateOffice({ ...office, paymentStatus: 'falhou' });
   }
-  persistToDisk();
 }
 
 // ---------- Admin Operations (Metadata ONLY — ZERO client narrative access) ----------
 
-export function getAdminOverview(): {
+export async function getAdminOverview(): Promise<{
   metrics: {
     totalOffices: number;
     demoOffices: number;
@@ -1357,27 +1452,35 @@ export function getAdminOverview(): {
   offices: AdminOfficeMetadata[];
   orders: PurchaseOrder[];
   adminLogs: AdminActionLog[];
-} {
-  const allOffices = Array.from(officesMap.values()).sort((a, b) =>
-    a.createdAt < b.createdAt ? 1 : -1
-  );
+}> {
+  const db = getDb();
+  const [allOffices, orders, adminLogs] = await Promise.all([
+    db.queryDocs<Office>(COLLECTIONS.offices, {
+      orderBy: [{ field: 'createdAt', direction: 'desc' }],
+    }),
+    db.queryDocs<PurchaseOrder>(COLLECTIONS.payments, {
+      orderBy: [{ field: 'createdAt', direction: 'desc' }],
+    }),
+    db.queryDocs<AdminActionLog>(COLLECTIONS.adminLogs, {
+      orderBy: [{ field: 'timestamp', direction: 'desc' }],
+      limit: 100,
+    }),
+  ]);
 
-  const metadata: AdminOfficeMetadata[] = allOffices.map((o) => ({
-    id: o.id,
-    name: o.name,
-    ownerEmail: o.ownerEmail,
-    status: o.status,
-    statusReason: o.statusReason,
-    createdAt: o.createdAt,
-    lastAccessAt: o.lastAccessAt,
-    casesCount: countCasesByOffice(o.id),
-    paymentStatus: o.paymentStatus,
-    paidAt: o.paidAt,
-    receiptCode: o.receiptCode,
-  }));
-
-  const orders = Array.from(purchaseOrders.values()).sort((a, b) =>
-    a.createdAt < b.createdAt ? 1 : -1
+  const metadata: AdminOfficeMetadata[] = await Promise.all(
+    allOffices.map(async (o) => ({
+      id: o.id,
+      name: o.name,
+      ownerEmail: o.ownerEmail,
+      status: o.status,
+      statusReason: o.statusReason,
+      createdAt: o.createdAt,
+      lastAccessAt: o.lastAccessAt,
+      casesCount: await countCasesByOffice(o.id),
+      paymentStatus: o.paymentStatus,
+      paidAt: o.paidAt,
+      receiptCode: o.receiptCode,
+    }))
   );
 
   const totalRevenueCents = orders
@@ -1397,55 +1500,43 @@ export function getAdminOverview(): {
     },
     offices: metadata,
     orders,
-    adminLogs: [...adminLogs],
+    adminLogs,
   };
 }
 
-export function adminSetOfficeStatus(params: {
+export async function adminSetOfficeStatus(params: {
   adminEmail: string;
   officeId: string;
   status: OfficeAccountStatus;
   reason: string;
-}): { office?: Office; error?: string } {
-  const office = getOfficeById(params.officeId);
+}): Promise<{ office?: Office; error?: string }> {
+  const db = getDb();
+  const office = await getOfficeById(params.officeId);
   if (!office) {
     return { error: 'Escritório não encontrado.' };
   }
   const now = new Date().toISOString();
 
-  office.status = params.status;
-  office.statusReason = params.reason.trim();
-  if (params.status === 'ativo') {
-    office.planLabel = 'Licença definitiva (liberação administrativa)';
-    office.demoCaseLimit = -1;
-    if (!office.receiptCode) {
-      office.receiptCode = `ADM-${office.id.slice(-6).toUpperCase()}`;
-    }
-    if (!office.paidAt) {
-      office.paidAt = now;
-    }
-  } else if (params.status === 'demo') {
-    office.planLabel = 'Demonstração gratuita';
-    office.demoCaseLimit = 1;
-  }
+  const updatedOffice: Office = {
+    ...office,
+    status: params.status,
+    statusReason: params.reason.trim(),
+    planLabel:
+      params.status === 'ativo'
+        ? 'Licença definitiva (liberação administrativa)'
+        : params.status === 'demo'
+          ? 'Demonstração gratuita'
+          : office.planLabel,
+    demoCaseLimit:
+      params.status === 'ativo' ? -1 : params.status === 'demo' ? 1 : office.demoCaseLimit,
+    receiptCode:
+      params.status === 'ativo'
+        ? office.receiptCode || `ADM-${office.id.slice(-6).toUpperCase()}`
+        : office.receiptCode,
+    paidAt: params.status === 'ativo' ? office.paidAt || now : office.paidAt,
+  };
 
-  officesMap.set(office.id, office);
-
-  if (params.status === 'bloqueado') {
-    for (const [tok, sess] of activeSessions.entries()) {
-      if (sess.officeId === office.id) {
-        activeSessions.delete(tok);
-      }
-    }
-  } else if (params.status === 'ativo') {
-    for (const [tok, sess] of activeSessions.entries()) {
-      if (sess.officeId === office.id) {
-        activeSessions.set(tok, { ...sess, isDemoMode: false });
-      }
-    }
-  }
-
-  adminLogs.unshift({
+  const logEntry: AdminActionLog = {
     id: `admlog-${crypto.randomUUID().slice(0, 8)}`,
     adminEmail: params.adminEmail,
     officeId: office.id,
@@ -1458,19 +1549,180 @@ export function adminSetOfficeStatus(params: {
           : 'Retornou escritório para demonstração',
     reason: params.reason.trim(),
     timestamp: now,
+  };
+
+  const ops: Array<
+    | { type: 'set'; collection: string; id: string; data: Record<string, unknown>; merge?: boolean }
+    | { type: 'delete'; collection: string; id: string }
+  > = [
+    {
+      type: 'set',
+      collection: COLLECTIONS.offices,
+      id: updatedOffice.id,
+      data: updatedOffice as unknown as Record<string, unknown>,
+    },
+    {
+      type: 'set',
+      collection: COLLECTIONS.adminLogs,
+      id: logEntry.id,
+      data: logEntry as unknown as Record<string, unknown>,
+    },
+  ];
+
+  const officeSessions = await db.queryDocs<StoredSessionDoc>(COLLECTIONS.sessions, {
+    filters: [{ field: 'officeId', op: '==', value: office.id }],
   });
+  if (params.status === 'bloqueado') {
+    for (const sess of officeSessions) {
+      ops.push({ type: 'delete', collection: COLLECTIONS.sessions, id: sess.tokenHash });
+    }
+  } else if (params.status === 'ativo') {
+    for (const sess of officeSessions) {
+      ops.push({
+        type: 'set',
+        collection: COLLECTIONS.sessions,
+        id: sess.tokenHash,
+        data: { isDemoMode: false },
+        merge: true,
+      });
+    }
+  }
 
-  persistToDisk();
-  return { office };
+  await db.runBatch(ops);
+  return { office: updatedOffice };
 }
 
-export function getSessionByToken(token: string): SessionRecord | null {
-  return activeSessions.get(token) ?? null;
+// ---------- Encrypted Backup Export (keeps narratives AES-256-GCM encrypted) ----------
+
+export async function exportEncryptedBackupSnapshot(triggeredBy: string): Promise<{
+  summary: BackupExportSummary;
+  snapshot: Record<string, unknown>;
+}> {
+  const db = getDb();
+  const [
+    offices,
+    users,
+    cases,
+    deadlines,
+    feeProposals,
+    accessLogs,
+    payments,
+    consentRecords,
+    adminLogs,
+  ] = await Promise.all([
+    db.queryDocs<Office>(COLLECTIONS.offices),
+    db.queryDocs<StoredUserDoc>(COLLECTIONS.users),
+    db.queryDocs<StoredLegalCaseDoc>(COLLECTIONS.cases), // stays AES-256-GCM encrypted!
+    db.queryDocs<ConfirmedDeadline>(COLLECTIONS.deadlines),
+    db.queryDocs<FeeProposal>(COLLECTIONS.feeProposals),
+    db.queryDocs<AccessLogEntry>(COLLECTIONS.accessLogs),
+    db.queryDocs<PurchaseOrder>(COLLECTIONS.payments),
+    db.queryDocs<ConsentRecord>(COLLECTIONS.consentRecords),
+    db.queryDocs<AdminActionLog>(COLLECTIONS.adminLogs),
+  ]);
+
+  const now = new Date().toISOString();
+  const backupId = `bkp-${now.slice(0, 10)}-${crypto.randomUUID().slice(0, 6)}`;
+
+  const summary: BackupExportSummary = {
+    id: backupId,
+    createdAt: now,
+    triggeredBy,
+    counts: {
+      offices: offices.length,
+      users: users.length,
+      cases: cases.length,
+      deadlines: deadlines.length,
+      feeProposals: feeProposals.length,
+      accessLogs: accessLogs.length,
+      payments: payments.length,
+      consentRecords: consentRecords.length,
+      adminLogs: adminLogs.length,
+    },
+  };
+
+  const logEntry: AdminActionLog = {
+    id: `admlog-${crypto.randomUUID().slice(0, 8)}`,
+    adminEmail: triggeredBy,
+    officeId: 'system-backup',
+    officeName: 'Sistema (Backup Firestore)',
+    action: 'Gerou exportação de backup criptografado',
+    reason: `ID ${backupId} — ${cases.length} atendimentos (relatos mantidos criptografados AES-256-GCM)`,
+    timestamp: now,
+  };
+
+  await db.runBatch([
+    {
+      type: 'set',
+      collection: COLLECTIONS.backups,
+      id: backupId,
+      data: summary as unknown as Record<string, unknown>,
+    },
+    {
+      type: 'set',
+      collection: COLLECTIONS.adminLogs,
+      id: logEntry.id,
+      data: logEntry as unknown as Record<string, unknown>,
+    },
+  ]);
+
+  // Never include password hashes or active session tokens in downloadable backups
+  const sanitizedUsers = users.map(stripPrivateUserFields);
+
+  return {
+    summary,
+    snapshot: {
+      format: 'justriagem-firestore-backup-v1',
+      encryptedFieldsNote:
+        'encryptedNarrative e encryptedTranscript permanecem cifrados com AES-256-GCM.',
+      summary,
+      collections: {
+        offices,
+        users: sanitizedUsers,
+        cases,
+        deadlines,
+        feeProposals,
+        accessLogs,
+        payments,
+        consentRecords,
+        adminLogs,
+      },
+    },
+  };
 }
 
-export function revokeSession(token: string): void {
-  activeSessions.delete(token);
-  persistToDisk();
+export async function listBackupSnapshots(): Promise<BackupExportSummary[]> {
+  return getDb().queryDocs<BackupExportSummary>(COLLECTIONS.backups, {
+    orderBy: [{ field: 'createdAt', direction: 'desc' }],
+    limit: 50,
+  });
 }
 
-loadFromDiskOrSeed();
+// ---------- Persistent Sessions ----------
+
+export async function getSessionByToken(token: string): Promise<SessionRecord | null> {
+  if (!token) return null;
+  const tokenHash = sha256Hex(token);
+  const doc = await getDb().getDoc<StoredSessionDoc>(COLLECTIONS.sessions, tokenHash);
+  if (!doc) return null;
+  if (doc.expiresAt && Date.now() > Date.parse(doc.expiresAt)) {
+    await getDb().deleteDoc(COLLECTIONS.sessions, tokenHash);
+    return null;
+  }
+  return {
+    token,
+    userId: doc.userId,
+    officeId: doc.officeId,
+    isDemoMode: doc.isDemoMode,
+    isAdmin: doc.isAdmin,
+    createdAt: doc.createdAt,
+    expiresAt: doc.expiresAt,
+    authProvider: doc.authProvider,
+  };
+}
+
+export async function revokeSession(token: string): Promise<void> {
+  if (!token) return;
+  const tokenHash = sha256Hex(token);
+  await getDb().deleteDoc(COLLECTIONS.sessions, tokenHash);
+}

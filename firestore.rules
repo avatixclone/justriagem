@@ -1,0 +1,60 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default-deny zero-trust posture:
+    // All reads and writes are executed exclusively by the JusTriagem Express server
+    // using the Firebase Admin SDK with authenticated session/token verification
+    // and strict officeId tenant isolation. Direct browser/client access is forbidden.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    match /offices/{officeId} {
+      allow read, write: if false;
+    }
+
+    match /users/{userId} {
+      allow read, write: if false;
+    }
+
+    match /cases/{caseId} {
+      allow read, write: if false;
+    }
+
+    match /deadlines/{deadlineId} {
+      allow read, write: if false;
+    }
+
+    match /feeProposals/{proposalId} {
+      allow read, write: if false;
+    }
+
+    match /accessLogs/{logId} {
+      allow read, write: if false;
+    }
+
+    match /sessions/{token} {
+      allow read, write: if false;
+    }
+
+    match /payments/{orderId} {
+      allow read, write: if false;
+    }
+
+    match /consentRecords/{consentId} {
+      allow read, write: if false;
+    }
+
+    match /adminLogs/{adminLogId} {
+      allow read, write: if false;
+    }
+
+    match /backups/{backupId} {
+      allow read, write: if false;
+    }
+
+    match /passwordResets/{resetId} {
+      allow read, write: if false;
+    }
+  }
+}

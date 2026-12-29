@@ -1,16 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import QRCode from 'qrcode';
 import {
   ArrowLeft,
   ArrowRight,
-  KeyRound,
   Lock,
   Mail,
   RotateCcw,
-  ShieldCheck,
   UserPlus,
 } from 'lucide-react';
 import type { AuthSessionResponse } from '../types';
+import { signInWithGooglePopup } from '../lib/firebaseClient';
 import { JusTriagemLogo } from './JusTriagemLogo';
 
 export type InitialAuthScreenMode = 'login' | 'register-demo' | 'register-purchase';
@@ -21,14 +19,30 @@ interface AuthGateProps {
   onAuthenticated: (session: AuthSessionResponse, intendedFlow?: 'demo' | 'purchase') => void;
 }
 
-type AuthScreenMode =
-  | 'login'
-  | 'totp'
-  | 'forgot'
-  | 'reset'
-  | 'register'
-  | 'register-totp'
-  | 'admin-bootstrap';
+type AuthScreenMode = 'login' | 'forgot' | 'reset' | 'register';
+
+function GoogleIcon() {
+  return (
+    <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        fill="#4285F4"
+        d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+      />
+      <path
+        fill="#34A853"
+        d="M12 24c3.3 0 6.08-1.09 8.105-2.96l-3.88-3.05c-1.1.74-2.51 1.18-4.225 1.18-3.24 0-5.99-2.19-6.97-5.14H1.015v3.14C3.035 21.18 7.195 24 12 24Z"
+      />
+      <path
+        fill="#FBBC05"
+        d="M5.03 14.03A7.2 7.2 0 0 1 4.65 12c0-.71.13-1.4.38-2.03V6.83H1.015A11.97 11.97 0 0 0 0 12c0 1.94.465 3.77 1.015 5.17l4.015-3.14Z"
+      />
+      <path
+        fill="#EA4335"
+        d="M12 4.83c1.8 0 3.41.62 4.685 1.83l3.51-3.51C18.075 1.19 15.3 0 12 0 7.195 0 3.035 2.82 1.015 6.83l4.015 3.14c.98-2.95 3.73-5.14 6.97-5.14Z"
+      />
+    </svg>
+  );
+}
 
 export function AuthGate({
   initialMode = 'login',
@@ -42,44 +56,27 @@ export function AuthGate({
     initialMode === 'register-purchase' ? 'purchase' : 'demo'
   );
 
-  // Login state
+  // Secondary email/password login
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
 
-  // Standard 2FA challenge (NO code ever shown)
-  const [challengeId, setChallengeId] = useState('');
-  const [challengeInfo, setChallengeInfo] = useState<{
-    lawyerName: string;
-    officeName: string;
-  } | null>(null);
-  const [totpCode, setTotpCode] = useState('');
-
-  // Registration state (Free Demo / Buy Now)
+  // Secondary email/password registration
   const [regOfficeName, setRegOfficeName] = useState('');
   const [regLawyerName, setRegLawyerName] = useState('');
   const [regOab, setRegOab] = useState('');
   const [regEmail, setRegEmail] = useState('');
   const [regDocument, setRegDocument] = useState('');
   const [regPassword, setRegPassword] = useState('');
-  const [registrationId, setRegistrationId] = useState('');
-  const [totpQrDataUrl, setTotpQrDataUrl] = useState<string>('');
-  const [totpSetupSecret, setTotpSetupSecret] = useState<string>('');
-  const [regTotpCode, setRegTotpCode] = useState('');
 
-  // Password recovery state (no reset code exposed)
+  // Password recovery state
   const [resetEmail, setResetEmail] = useState('');
   const [resetCode, setResetCode] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [resetInfoMsg, setResetInfoMsg] = useState<string | null>(null);
   const [resetSuccessMsg, setResetSuccessMsg] = useState<string | null>(null);
 
-  // First-run Admin bootstrap claim (no hardcoded passwords)
-  const [needsAdminBootstrap, setNeedsAdminBootstrap] = useState(false);
-  const [adminNewPassword, setAdminNewPassword] = useState('');
-  const [adminQrDataUrl, setAdminQrDataUrl] = useState<string>('');
-  const [adminTotpSecret, setAdminTotpSecret] = useState<string>('');
-
   const [loading, setLoading] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -88,18 +85,37 @@ export function AuthGate({
     setError(null);
   }, [initialMode]);
 
-  useEffect(() => {
-    fetch('/api/auth/admin-bootstrap-status')
-      .then((r) => r.json())
-      .then((d) => setNeedsAdminBootstrap(Boolean(d.needsBootstrap)))
-      .catch(() => {});
-  }, []);
-
-  const renderQr = async (otpauthUri: string): Promise<string> => {
+  const handleGoogleSignIn = async () => {
+    setError(null);
+    setGoogleLoading(true);
     try {
-      return await QRCode.toDataURL(otpauthUri, { width: 180, margin: 1 });
-    } catch {
-      return '';
+      const { idToken } = await signInWithGooglePopup();
+      const res = await fetch('/api/auth/google', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken, intendedFlow }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || 'Não foi possível entrar com Google.');
+        return;
+      }
+      onAuthenticated(data as AuthSessionResponse, data.intendedFlow);
+    } catch (err) {
+      const code = (err as { code?: string })?.code ?? '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setError('Login com Google cancelado.');
+      } else if (code === 'auth/popup-blocked') {
+        setError('A janela de login do Google foi bloqueada pelo navegador. Libere pop-ups e tente novamente.');
+      } else if (code === 'auth/unauthorized-domain') {
+        setError(
+          'Este domínio ainda não está autorizado no Firebase Authentication. Adicione o domínio em Authentication > Settings > Authorized domains.'
+        );
+      } else {
+        setError('Erro ao autenticar com Google. Tente novamente.');
+      }
+    } finally {
+      setGoogleLoading(false);
     }
   };
 
@@ -118,13 +134,7 @@ export function AuthGate({
         setError(data.error || 'E-mail ou senha inválidos.');
         return;
       }
-      setChallengeId(data.challengeId);
-      setChallengeInfo({
-        lawyerName: data.lawyerName,
-        officeName: data.officeName,
-      });
-      setTotpCode('');
-      setMode('totp');
+      onAuthenticated(data as AuthSessionResponse);
     } catch {
       setError('Erro de conexão ao validar acesso.');
     } finally {
@@ -136,9 +146,7 @@ export function AuthGate({
     setError(null);
     setLoading(true);
     try {
-      const res = await fetch('/api/auth/demo-entry', {
-        method: 'POST',
-      });
+      const res = await fetch('/api/auth/demo-entry', { method: 'POST' });
       const data = await res.json();
       if (!res.ok) {
         setError(data.error || 'Não foi possível abrir o ambiente de demonstração.');
@@ -152,35 +160,12 @@ export function AuthGate({
     }
   };
 
-  const handleTotpSubmit = async (e: React.FormEvent) => {
+  const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setLoading(true);
     try {
-      const res = await fetch('/api/auth/verify-2fa', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ challengeId, code: totpCode }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || 'Código 2FA inválido.');
-        return;
-      }
-      onAuthenticated(data as AuthSessionResponse);
-    } catch {
-      setError('Erro de conexão ao verificar código.');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleRegisterStart = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setLoading(true);
-    try {
-      const res = await fetch('/api/auth/register-start', {
+      const res = await fetch('/api/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -195,39 +180,12 @@ export function AuthGate({
       });
       const data = await res.json();
       if (!res.ok) {
-        setError(data.error || 'Não foi possível iniciar o cadastro.');
-        return;
-      }
-      setRegistrationId(data.registrationId);
-      setTotpSetupSecret(data.totpSecret);
-      setTotpQrDataUrl(await renderQr(data.otpauthUri));
-      setRegTotpCode('');
-      setMode('register-totp');
-    } catch {
-      setError('Erro de conexão ao cadastrar escritório.');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleRegisterVerifyTotp = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setLoading(true);
-    try {
-      const res = await fetch('/api/auth/register-verify-totp', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ registrationId, code: regTotpCode }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || 'Código do autenticador inválido.');
+        setError(data.error || 'Não foi possível concluir o cadastro.');
         return;
       }
       onAuthenticated(data as AuthSessionResponse, data.intendedFlow);
     } catch {
-      setError('Erro de conexão ao confirmar 2FA.');
+      setError('Erro de conexão ao cadastrar escritório.');
     } finally {
       setLoading(false);
     }
@@ -250,7 +208,7 @@ export function AuthGate({
       }
       setResetInfoMsg(
         data.message ||
-          'Se o e-mail estiver cadastrado, um código temporário foi enviado ao canal de recuperação.'
+          'Se o e-mail estiver cadastrado com senha, um código temporário foi enviado ao canal de recuperação.'
       );
       setMode('reset');
     } catch {
@@ -286,31 +244,17 @@ export function AuthGate({
     }
   };
 
-  const handleAdminBootstrap = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setLoading(true);
-    try {
-      const res = await fetch('/api/auth/admin-bootstrap', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: adminNewPassword }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || 'Não foi possível configurar o acesso administrativo.');
-        return;
-      }
-      setAdminTotpSecret(data.totpSecret);
-      setAdminQrDataUrl(await renderQr(data.otpauthUri));
-      setNeedsAdminBootstrap(false);
-      setEmail('comercial@avatix.com.br');
-    } catch {
-      setError('Erro de conexão ao configurar administrador.');
-    } finally {
-      setLoading(false);
-    }
-  };
+  const googlePrimaryButton = (
+    <button
+      type="button"
+      onClick={handleGoogleSignIn}
+      disabled={googleLoading || loading}
+      className="w-full min-h-[48px] px-4 py-3 bg-white hover:bg-slate-50 border-2 border-[#162947]/20 hover:border-[#162947] disabled:opacity-60 text-slate-900 text-sm font-semibold rounded-xl flex items-center justify-center gap-2.5 transition-colors"
+    >
+      <GoogleIcon />
+      <span>{googleLoading ? 'Conectando ao Google...' : 'Entrar com Google'}</span>
+    </button>
+  );
 
   return (
     <div className="min-h-screen bg-[#F7F8FA] flex flex-col justify-center px-4 py-8 sm:px-6">
@@ -339,11 +283,11 @@ export function AuthGate({
         <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-7 space-y-5">
           {mode === 'login' && (
             <>
-              <form onSubmit={handleLoginSubmit} className="space-y-4">
+              <div className="space-y-3">
                 <div>
-                  <h2 className="text-lg font-semibold text-slate-900">Entrar no escritório</h2>
+                  <h2 className="text-lg font-semibold text-slate-900">Entrar no JusTriagem</h2>
                   <p className="mt-0.5 text-xs text-slate-500">
-                    Acesso protegido com senha e aplicativo autenticador (2FA).
+                    Acesso rápido e seguro para escritórios e administração (sem código adicional).
                   </p>
                 </div>
 
@@ -353,6 +297,19 @@ export function AuthGate({
                   </div>
                 )}
 
+                {googlePrimaryButton}
+                <p className="text-[11px] text-slate-500 text-center">
+                  Conta nova cria demonstração gratuita (1 atendimento). Quem já comprou entra com os dados salvos.
+                </p>
+              </div>
+
+              <div className="relative flex items-center gap-3">
+                <div className="flex-1 border-t border-slate-200" />
+                <span className="text-[11px] font-medium text-slate-400">ou e-mail e senha</span>
+                <div className="flex-1 border-t border-slate-200" />
+              </div>
+
+              <form onSubmit={handleLoginSubmit} className="space-y-4">
                 <div>
                   <label htmlFor="login-email" className="block text-sm font-medium text-slate-700 mb-1.5">
                     E-mail profissional
@@ -413,10 +370,10 @@ export function AuthGate({
 
                 <button
                   type="submit"
-                  disabled={loading}
-                  className="w-full min-h-[48px] px-4 py-3 bg-[#162947] hover:bg-[#1E3A63] disabled:opacity-60 text-white text-sm font-semibold rounded-xl flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+                  disabled={loading || googleLoading}
+                  className="w-full min-h-[46px] px-4 py-2.5 bg-[#162947] hover:bg-[#1E3A63] disabled:opacity-60 text-white text-sm font-semibold rounded-xl flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
                 >
-                  <span>{loading ? 'Validando...' : 'Continuar'}</span>
+                  <span>{loading ? 'Entrando...' : 'Entrar com e-mail'}</span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
               </form>
@@ -432,50 +389,45 @@ export function AuthGate({
                   className="w-full min-h-[44px] px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-[#162947] text-xs font-semibold rounded-xl inline-flex items-center justify-center gap-1.5"
                 >
                   <UserPlus className="w-3.5 h-3.5" />
-                  <span>Cadastrar escritório para testar grátis</span>
+                  <span>Cadastrar escritório com e-mail</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={handleDirectDemoEntry}
-                  disabled={loading}
+                  disabled={loading || googleLoading}
                   className="w-full min-h-[42px] px-4 py-2 border border-slate-300 hover:border-[#162947] hover:bg-slate-50 text-slate-700 text-xs font-medium rounded-xl transition-colors"
                 >
                   Abrir demonstração rápida (dados fictícios)
                 </button>
-
-                {needsAdminBootstrap && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setError(null);
-                      setMode('admin-bootstrap');
-                    }}
-                    className="w-full text-center text-[11px] text-slate-500 hover:text-[#162947] pt-1 underline"
-                  >
-                    Primeiro acesso AVATIX? Configurar senha e 2FA do Admin
-                  </button>
-                )}
               </div>
             </>
           )}
 
           {mode === 'register' && (
-            <form onSubmit={handleRegisterStart} className="space-y-4">
+            <div className="space-y-4">
               <div>
                 <h2 className="text-lg font-semibold text-slate-900">
                   {intendedFlow === 'purchase'
-                    ? 'Cadastrar escritório e comprar (R$ 400)'
-                    : 'Testar grátis — cadastrar escritório'}
+                    ? 'Criar conta e comprar licença (R$ 400)'
+                    : 'Testar grátis — criar conta do escritório'}
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-500">
                   {intendedFlow === 'purchase'
-                    ? 'Crie sua conta com 2FA e siga direto para o pagamento único no Asaas.'
-                    : 'Inclui 1 atendimento completo gratuito. Se comprar depois, todos os dados são mantidos.'}
+                    ? 'Entre com Google ou crie seu acesso para seguir direto ao pagamento único no Asaas.'
+                    : 'Inclui 1 atendimento completo gratuito. Ao comprar depois, todos os dados são mantidos.'}
                 </p>
               </div>
 
-              <div className="space-y-3">
+              {googlePrimaryButton}
+
+              <div className="relative flex items-center gap-3">
+                <div className="flex-1 border-t border-slate-200" />
+                <span className="text-[11px] font-medium text-slate-400">ou cadastrar com e-mail</span>
+                <div className="flex-1 border-t border-slate-200" />
+              </div>
+
+              <form onSubmit={handleRegisterSubmit} className="space-y-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
                     Nome do escritório *
@@ -561,22 +513,28 @@ export function AuthGate({
                     required
                   />
                 </div>
-              </div>
 
-              {error && (
-                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
-                  {error}
-                </div>
-              )}
+                {error && (
+                  <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
+                    {error}
+                  </div>
+                )}
 
-              <button
-                type="submit"
-                disabled={loading}
-                className="w-full min-h-[48px] px-4 py-2.5 bg-[#162947] hover:bg-[#1E3A63] disabled:opacity-60 text-white text-sm font-semibold rounded-xl flex items-center justify-center gap-2"
-              >
-                <span>{loading ? 'Preparando 2FA...' : 'Avançar para configurar 2FA'}</span>
-                <ArrowRight className="w-4 h-4" />
-              </button>
+                <button
+                  type="submit"
+                  disabled={loading || googleLoading}
+                  className="w-full min-h-[48px] px-4 py-2.5 bg-[#162947] hover:bg-[#1E3A63] disabled:opacity-60 text-white text-sm font-semibold rounded-xl flex items-center justify-center gap-2"
+                >
+                  <span>
+                    {loading
+                      ? 'Criando escritório...'
+                      : intendedFlow === 'purchase'
+                        ? 'Criar conta e seguir para pagamento'
+                        : 'Criar conta gratuita e entrar'}
+                  </span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              </form>
 
               <div className="text-center text-xs text-slate-500">
                 Já tem conta?{' '}
@@ -591,142 +549,7 @@ export function AuthGate({
                   Entrar no escritório
                 </button>
               </div>
-            </form>
-          )}
-
-          {mode === 'register-totp' && (
-            <form onSubmit={handleRegisterVerifyTotp} className="space-y-4">
-              <div>
-                <h2 className="text-lg font-semibold text-slate-900">
-                  Ativar autenticação em 2 etapas (TOTP)
-                </h2>
-                <p className="mt-1 text-xs text-slate-600">
-                  Escaneie o QR Code no Google Authenticator, Authy ou aplicativo compatível e digite
-                  o código de 6 dígitos gerado pelo aplicativo.
-                </p>
-              </div>
-
-              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 flex flex-col items-center gap-3 text-center">
-                {totpQrDataUrl && (
-                  <img
-                    src={totpQrDataUrl}
-                    alt="QR Code TOTP"
-                    className="w-44 h-44 bg-white p-2 rounded-xl border border-slate-200"
-                  />
-                )}
-                <div className="text-[11px] text-slate-600">
-                  Chave manual (se preferir digitar no app):{' '}
-                  <div className="mt-1 font-mono-tabular font-semibold text-slate-900 break-all">
-                    {totpSetupSecret}
-                  </div>
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1.5">
-                  Código de 6 dígitos do aplicativo *
-                </label>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={6}
-                  value={regTotpCode}
-                  onChange={(e) => setRegTotpCode(e.target.value.replace(/\D/g, ''))}
-                  placeholder="000000"
-                  className="w-full min-h-[44px] px-4 py-2 text-base font-mono-tabular tracking-widest border border-slate-300 rounded-xl"
-                  required
-                />
-              </div>
-
-              {error && (
-                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
-                  {error}
-                </div>
-              )}
-
-              <div className="flex gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setError(null);
-                    setMode('register');
-                  }}
-                  className="w-1/3 min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-xs font-medium text-slate-700"
-                >
-                  Voltar
-                </button>
-                <button
-                  type="submit"
-                  disabled={loading || regTotpCode.length !== 6}
-                  className="w-2/3 min-h-[44px] px-4 py-2 bg-[#162947] hover:bg-[#1E3A63] disabled:opacity-60 text-white rounded-xl text-sm font-semibold flex items-center justify-center gap-2"
-                >
-                  <ShieldCheck className="w-4 h-4" />
-                  <span>{loading ? 'Concluindo...' : 'Ativar conta e entrar'}</span>
-                </button>
-              </div>
-            </form>
-          )}
-
-          {mode === 'totp' && challengeInfo && (
-            <form onSubmit={handleTotpSubmit} className="space-y-4">
-              <div>
-                <h2 className="text-lg font-semibold text-slate-900">Verificação em duas etapas</h2>
-                <p className="mt-1 text-xs text-slate-600">
-                  {challengeInfo.lawyerName} · {challengeInfo.officeName}
-                </p>
-              </div>
-
-              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600">
-                Digite o código de 6 dígitos exibido no seu aplicativo autenticador (TOTP).
-              </div>
-
-              <div>
-                <label htmlFor="totp-code" className="block text-sm font-medium text-slate-700 mb-1.5">
-                  Código de 6 dígitos
-                </label>
-                <div className="relative">
-                  <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    id="totp-code"
-                    type="text"
-                    inputMode="numeric"
-                    maxLength={6}
-                    value={totpCode}
-                    onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, ''))}
-                    placeholder="000000"
-                    className="w-full min-h-[44px] pl-10 pr-4 py-2 text-base font-mono-tabular tracking-widest border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#162947]"
-                    required
-                  />
-                </div>
-              </div>
-
-              {error && (
-                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
-                  {error}
-                </div>
-              )}
-
-              <div className="flex flex-col sm:flex-row gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode('login');
-                    setError(null);
-                  }}
-                  className="sm:w-1/3 min-h-[44px] px-4 py-2.5 border border-slate-300 text-slate-700 text-sm font-medium rounded-xl hover:bg-slate-50"
-                >
-                  Voltar
-                </button>
-                <button
-                  type="submit"
-                  disabled={loading || totpCode.length !== 6}
-                  className="sm:w-2/3 min-h-[48px] px-4 py-2.5 bg-[#162947] hover:bg-[#1E3A63] disabled:opacity-60 text-white text-sm font-semibold rounded-xl flex items-center justify-center gap-2"
-                >
-                  <span>{loading ? 'Verificando...' : 'Confirmar e entrar'}</span>
-                  <ShieldCheck className="w-4 h-4" />
-                </button>
-              </div>
-            </form>
+            </div>
           )}
 
           {mode === 'forgot' && (
@@ -734,7 +557,7 @@ export function AuthGate({
               <div>
                 <h2 className="text-lg font-semibold text-slate-900">Recuperar senha</h2>
                 <p className="mt-1 text-xs text-slate-600">
-                  Informe o e-mail cadastrado no escritório para gerar o código de redefinição.
+                  Informe o e-mail cadastrado com senha para gerar o código de redefinição.
                 </p>
               </div>
 
@@ -845,85 +668,10 @@ export function AuthGate({
               </div>
             </form>
           )}
-
-          {mode === 'admin-bootstrap' && (
-            <div className="space-y-4">
-              <div>
-                <h2 className="text-lg font-semibold text-slate-900">
-                  Configuração inicial do Admin (AVATIX)
-                </h2>
-                <p className="mt-1 text-xs text-slate-600">
-                  Conta exclusiva: <strong>comercial@avatix.com.br</strong>
-                </p>
-              </div>
-
-              {adminQrDataUrl ? (
-                <div className="space-y-3">
-                  <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 flex flex-col items-center gap-2 text-center">
-                    <img
-                      src={adminQrDataUrl}
-                      alt="QR Code TOTP Admin"
-                      className="w-40 h-40 bg-white p-2 rounded-xl border border-slate-200"
-                    />
-                    <div className="text-[11px] text-slate-600">
-                      Adicione no autenticador e clique abaixo para entrar:
-                      <div className="font-mono-tabular font-semibold text-slate-900 mt-1 break-all">
-                        {adminTotpSecret}
-                      </div>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setMode('login')}
-                    className="w-full min-h-[44px] px-4 py-2 bg-[#162947] text-white rounded-xl text-sm font-semibold"
-                  >
-                    Ir para o login
-                  </button>
-                </div>
-              ) : (
-                <form onSubmit={handleAdminBootstrap} className="space-y-3">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Nova senha do administrador (mín. 8 caracteres)
-                    </label>
-                    <input
-                      type="password"
-                      minLength={8}
-                      value={adminNewPassword}
-                      onChange={(e) => setAdminNewPassword(e.target.value)}
-                      className="w-full min-h-[42px] px-3.5 py-2 text-sm border border-slate-300 rounded-xl"
-                      required
-                    />
-                  </div>
-                  {error && (
-                    <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
-                      {error}
-                    </div>
-                  )}
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setMode('login')}
-                      className="w-1/3 min-h-[42px] border border-slate-300 rounded-xl text-xs font-medium text-slate-700"
-                    >
-                      Voltar
-                    </button>
-                    <button
-                      type="submit"
-                      disabled={loading}
-                      className="w-2/3 min-h-[42px] bg-[#162947] text-white rounded-xl text-xs font-semibold"
-                    >
-                      {loading ? 'Configurando...' : 'Definir senha e gerar QR 2FA'}
-                    </button>
-                  </div>
-                </form>
-              )}
-            </div>
-          )}
         </div>
 
         <p className="mt-5 text-center text-xs text-slate-500">
-          Comunicação criptografada · Dados protegidos e isolados por escritório
+          Dados armazenados com criptografia em trânsito e em repouso · Isolamento por escritório
         </p>
       </div>
     </div>
