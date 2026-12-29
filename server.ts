@@ -12,11 +12,14 @@ import {
   appendAccessLog,
   authenticateByEmailAndPasswordDirect,
   authenticateWithGoogle,
+  buildOfficeUsageSummary,
   confirmPasswordReset,
+  consumeOfficeAudioSeconds,
   countCasesByOffice,
   createDirectDemoSession,
   deleteCaseForOffice,
   exportEncryptedBackupSnapshot,
+  exportOfficeBackupAndConsumeQuota,
   getAccessLogsByOffice,
   getAdminOverview,
   getCaseByIdForOffice,
@@ -28,6 +31,7 @@ import {
   getLawyerById,
   getMembersByOffice,
   getOfficeById,
+  getOrdersByOffice,
   getPendingOrderByOffice,
   getProposalForOffice,
   getProposalsByOffice,
@@ -58,12 +62,14 @@ import {
 } from './src/server/asaas.ts';
 import { structureClientNarrative, transcribeClientAudio } from './src/server/gemini.ts';
 import {
+  ADDON_PACKAGES,
   LGPD_TERM_CURRENT,
   PRODUCT_PRICE_CENTS,
   type CaseAttachment,
   type ConfirmedDeadline,
   type FeeProposal,
   type LegalCase,
+  type OrderType,
   type PurchaseOrder,
 } from './src/types.ts';
 import { buildPixPayload } from './src/utils/pix.ts';
@@ -405,7 +411,7 @@ async function startServer() {
     wrapAsync(async (req: AuthenticatedRequest, res) => {
       const session = req.authSession!;
       const { lawyer, office } = await getLawyerAndOffice(session);
-      const [officeMembers, cases, deadlines, proposals, accessLogs, consentRecords, latestOrder] =
+      const [officeMembers, cases, deadlines, proposals, accessLogs, consentRecords, orders] =
         await Promise.all([
           getMembersByOffice(office.id),
           getCasesByOffice(office.id),
@@ -413,22 +419,49 @@ async function startServer() {
           getProposalsByOffice(office.id),
           getAccessLogsByOffice(office.id),
           getConsentRecordsByOffice(office.id),
-          getLatestOrderByOffice(office.id),
+          getOrdersByOffice(office.id),
         ]);
 
       res.json({
         office,
         user: lawyer,
         isDemoMode: office.status === 'demo',
+        usage: buildOfficeUsageSummary(office),
         officeMembers,
         cases,
         deadlines,
         proposals,
         accessLogs,
         consentRecords,
-        latestOrder,
+        latestOrder: orders[0] ?? null,
+        orders,
         asaasConfigured: isAsaasConfigured(),
       });
+    })
+  );
+
+  app.post(
+    '/api/office/backup/export',
+    requireOfficeUser,
+    wrapAsync(async (req: AuthenticatedRequest, res) => {
+      const session = req.authSession!;
+      const { lawyer, office } = await getLawyerAndOffice(session);
+
+      const result = await exportOfficeBackupAndConsumeQuota(office.id, lawyer);
+      if (result.error || !result.snapshot || !result.backupId) {
+        const statusCode = result.code === 'BACKUP_LIMIT_REACHED' ? 403 : 400;
+        res.status(statusCode).json({
+          code: result.code,
+          error: result.error || 'Não foi possível gerar o backup do escritório.',
+          usage: result.summary,
+        });
+        return;
+      }
+
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="justriagem-${result.backupId}.json"`);
+      res.setHeader('X-Backup-Id', result.backupId);
+      res.send(JSON.stringify(result.snapshot, null, 2));
     })
   );
 
@@ -465,7 +498,7 @@ async function startServer() {
     })
   );
 
-  // ---------- Asaas R$ 400 Single-Payment Checkout & Idempotent Webhook ----------
+  // ---------- Asaas Checkout (License + Audio Packs + Optional Quarterly Maintenance) & Idempotent Webhook ----------
   app.post(
     '/api/billing/checkout',
     requireOfficeUser,
@@ -473,8 +506,28 @@ async function startServer() {
       const session = req.authSession!;
       const { lawyer, office } = await getLawyerAndOffice(session);
 
-      if (office.status === 'ativo') {
+      const rawOrderType = req.body?.orderType;
+      const validOrderTypes: OrderType[] = [
+        'license',
+        'audio_pack_60',
+        'audio_pack_180',
+        'quarterly_plan',
+      ];
+      const orderType: OrderType =
+        typeof rawOrderType === 'string' && validOrderTypes.includes(rawOrderType as OrderType)
+          ? (rawOrderType as OrderType)
+          : 'license';
+
+      if (orderType === 'license' && office.status === 'ativo') {
         res.status(400).json({ error: 'Este escritório já possui licença definitiva ativa.' });
+        return;
+      }
+
+      if (orderType !== 'license' && office.status !== 'ativo') {
+        res.status(403).json({
+          error:
+            'Adquira primeiro a licença definitiva (R$ 400, pagamento único) para contratar pacotes extras ou expansão trimestral.',
+        });
         return;
       }
 
@@ -491,11 +544,21 @@ async function startServer() {
         return;
       }
 
-      const existingPending = await getPendingOrderByOffice(office.id);
+      const existingPending = await getPendingOrderByOffice(office.id, orderType);
       if (existingPending) {
         res.json({ order: existingPending, reused: true });
         return;
       }
+
+      // Always derive price, description and audio credits on the server
+      const addonDef = orderType === 'license' ? null : ADDON_PACKAGES[orderType];
+      const amountCents = addonDef ? addonDef.amountCents : PRODUCT_PRICE_CENTS;
+      const description = addonDef
+        ? addonDef.description
+        : 'JusTriagem — Licença definitiva (pagamento único, sem mensalidade)';
+      const creditAudioSeconds = addonDef?.creditAudioMinutes
+        ? addonDef.creditAudioMinutes * 60
+        : 0;
 
       try {
         const orderId = `ord-${crypto.randomUUID().slice(0, 8)}`;
@@ -504,8 +567,9 @@ async function startServer() {
           officeName: office.name,
           ownerEmail: office.ownerEmail,
           ownerCpfCnpj: doc,
-          amountCents: PRODUCT_PRICE_CENTS,
+          amountCents,
           externalReference: orderId,
+          description,
         });
 
         const order: PurchaseOrder = {
@@ -518,23 +582,30 @@ async function startServer() {
           checkoutUrl: asaasResult.checkoutUrl,
           pixQrCodeBase64: asaasResult.pixQrCodeBase64,
           pixCopyPaste: asaasResult.pixCopyPaste,
-          amountCents: PRODUCT_PRICE_CENTS,
+          amountCents,
           status: 'pendente',
           createdAt: new Date().toISOString(),
           paidAt: null,
           receiptCode: null,
           processedEventIds: [],
           confirmationEmailSentAt: null,
+          orderType,
+          description,
+          creditAudioSeconds: creditAudioSeconds > 0 ? creditAudioSeconds : undefined,
         };
         await savePurchaseOrder(order);
 
-        await updateOffice({ ...office, ownerDocument: doc, paymentStatus: 'pendente' });
+        if (orderType === 'license') {
+          await updateOffice({ ...office, ownerDocument: doc, paymentStatus: 'pendente' });
+        } else if (doc !== office.ownerDocument) {
+          await updateOffice({ ...office, ownerDocument: doc });
+        }
 
         await appendAccessLog({
           officeId: office.id,
           userId: lawyer.id,
           userName: lawyer.name,
-          action: 'Iniciou checkout de licença definitiva (R$ 400,00) no Asaas',
+          action: `Iniciou checkout Asaas: ${description} (${(amountCents / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })})`,
           targetType: 'billing',
           targetId: order.id,
           targetLabel: office.name,
@@ -554,10 +625,25 @@ async function startServer() {
     requireOfficeUser,
     wrapAsync(async (req: AuthenticatedRequest, res) => {
       const { office } = await getLawyerAndOffice(req.authSession!);
-      const order = await getLatestOrderByOffice(office.id);
+      const orders = await getOrdersByOffice(office.id);
+      const requestedOrderId =
+        typeof req.query.orderId === 'string' ? req.query.orderId.trim() : '';
+      const requestedType =
+        typeof req.query.orderType === 'string' ? req.query.orderType.trim() : '';
+
+      let order: PurchaseOrder | null = orders[0] ?? null;
+      if (requestedOrderId) {
+        order = orders.find((o) => o.id === requestedOrderId) ?? null;
+      } else if (requestedType) {
+        order =
+          orders.find((o) => (o.orderType ?? 'license') === requestedType) ?? null;
+      }
+
       res.json({
         office,
         order,
+        orders,
+        usage: buildOfficeUsageSummary(office),
         asaasConfigured: isAsaasConfigured(),
       });
     })
@@ -591,6 +677,7 @@ async function startServer() {
         res.json({
           ok: true,
           idempotent: result.alreadyPaid,
+          orderType: result.order?.orderType ?? 'license',
           activated: Boolean(result.office && result.office.status === 'ativo'),
         });
         return;
@@ -804,7 +891,9 @@ async function startServer() {
     '/api/intake/transcribe',
     requireOfficeUser,
     wrapAsync(async (req: AuthenticatedRequest, res) => {
-      const { base64Audio, mimeType } = req.body ?? {};
+      const session = req.authSession!;
+      const { office } = await getLawyerAndOffice(session);
+      const { base64Audio, mimeType, durationSeconds } = req.body ?? {};
       if (typeof base64Audio !== 'string' || !base64Audio.trim()) {
         res.status(400).json({ error: 'Envie os dados de áudio em base64.' });
         return;
@@ -814,12 +903,56 @@ async function startServer() {
           ? mimeType.split(';')[0]
           : 'audio/webm';
 
+      // Conservative server-side duration estimate to block spoofed duration claims
+      const decodedBytes = Math.floor((base64Audio.trim().length * 3) / 4);
+      if (decodedBytes > 10 * 1024 * 1024) {
+        res.status(400).json({ error: 'O arquivo de áudio excede o limite de 10 MB.' });
+        return;
+      }
+      const bytesPerSecFloor = safeMime.includes('wav') || safeMime.includes('pcm') ? 88200 : 16000;
+      const estimatedBySizeSeconds = Math.max(1, Math.ceil(decodedBytes / bytesPerSecFloor));
+      const reportedSeconds =
+        typeof durationSeconds === 'number' && Number.isFinite(durationSeconds) && durationSeconds > 0
+          ? Math.ceil(durationSeconds)
+          : 0;
+      const chargedSeconds = Math.max(reportedSeconds, estimatedBySizeSeconds);
+
+      const usageBefore = buildOfficeUsageSummary(office);
+      if (usageBefore.audioTotalRemainingSeconds <= 0) {
+        res.status(403).json({
+          code: 'AUDIO_LIMIT_REACHED',
+          usage: usageBefore,
+          error:
+            office.status === 'demo'
+              ? 'Você atingiu o limite de áudio da demonstração gratuita. Envie o relato por texto ou adquira a licença definitiva.'
+              : 'Você atingiu o limite mensal de áudio incluído na licença (30 min/mês). A triagem por texto continua ilimitada — ou compre um pacote extra na aba Plano.',
+        });
+        return;
+      }
+
+      if (chargedSeconds > usageBefore.audioTotalRemainingSeconds) {
+        const remainingMin = Math.floor(usageBefore.audioTotalRemainingSeconds / 60);
+        const remainingSec = usageBefore.audioTotalRemainingSeconds % 60;
+        const neededMin = Math.ceil(chargedSeconds / 60);
+        res.status(403).json({
+          code: 'AUDIO_LIMIT_REACHED',
+          usage: usageBefore,
+          error: `Saldo insuficiente de áudio para este envio (~${neededMin} min estimado; restam ${remainingMin} min ${remainingSec}s). A triagem por texto continua ilimitada — ou compre um pacote extra na aba Plano.`,
+        });
+        return;
+      }
+
       try {
         const result = await transcribeClientAudio({
           base64Audio,
           mimeType: safeMime,
         });
-        res.json(result);
+        const consumed = await consumeOfficeAudioSeconds(office.id, chargedSeconds);
+        res.json({
+          ...result,
+          chargedSeconds,
+          usage: consumed.summary,
+        });
       } catch (err) {
         const message =
           err instanceof Error ? err.message : 'Falha ao transcrever o áudio do cliente.';

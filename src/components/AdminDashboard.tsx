@@ -402,28 +402,44 @@ export function AdminDashboard({ token, adminUser, onLogout }: AdminDashboardPro
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <section className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3">
             <h2 className="text-base font-bold text-slate-900">
-              Cobranças Asaas (R$ 400 único)
+              Cobranças Asaas (Licenças e Pacotes)
             </h2>
             {orders.length === 0 ? (
               <p className="text-xs text-slate-500">Nenhuma cobrança Asaas gerada até o momento.</p>
             ) : (
               <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
-                {orders.map((ord) => (
-                  <div key={ord.id} className="p-3.5 text-xs flex items-center justify-between gap-3">
-                    <div>
-                      <div className="font-semibold text-slate-900">{ord.officeName}</div>
-                      <div className="text-slate-500">
-                        {ord.ownerEmail} · {ord.status === 'pago' ? `Recibo ${ord.receiptCode}` : ord.status}
+                {orders.map((ord) => {
+                  const typeLabel =
+                    !ord.orderType || ord.orderType === 'license'
+                      ? 'Licença R$ 400'
+                      : ord.orderType === 'audio_pack_60'
+                        ? '+60 min áudio'
+                        : ord.orderType === 'audio_pack_180'
+                          ? '+180 min áudio'
+                          : 'Trimestral (90d)';
+                  return (
+                    <div key={ord.id} className="p-3.5 text-xs flex items-center justify-between gap-3">
+                      <div>
+                        <div className="font-semibold text-slate-900">
+                          {ord.officeName}{' '}
+                          <span className="font-normal text-slate-500">· {typeLabel}</span>
+                        </div>
+                        <div className="text-slate-500">
+                          {ord.ownerEmail} ·{' '}
+                          {ord.status === 'pago' ? `Recibo ${ord.receiptCode}` : ord.status}
+                        </div>
+                      </div>
+                      <div className="text-right font-mono-tabular">
+                        <div className="font-bold text-slate-900">
+                          {formatCurrencyBRL(ord.amountCents)}
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          {new Date(ord.createdAt).toLocaleDateString('pt-BR')}
+                        </div>
                       </div>
                     </div>
-                    <div className="text-right font-mono-tabular">
-                      <div className="font-bold text-slate-900">{formatCurrencyBRL(ord.amountCents)}</div>
-                      <div className="text-[11px] text-slate-500">
-                        {new Date(ord.createdAt).toLocaleDateString('pt-BR')}
-                      </div>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>

@@ -446,11 +446,13 @@ function TermsBody({ onNavigate }: { onNavigate: (path: string) => void }) {
 
       <section className="space-y-2">
         <h2 className="text-base sm:text-lg font-bold text-[#162947]">
-          3. Preço, pagamento único e liberação
+          3. Preço, pagamento único, franquia mensal e pacotes extras
         </h2>
         <p>
           A licença definitiva do JusTriagem para o escritório cadastrado (até 5 advogados ou
-          associados) custa <strong>R$ 400,00 em pagamento único, sem mensalidade</strong>.
+          associados) custa <strong>R$ 400,00 em pagamento único, sem mensalidade</strong>, e inclui{' '}
+          <strong>triagem por texto ilimitada</strong>, <strong>30 minutos/mês</strong> de
+          transcrição de áudio e <strong>2 backups/mês</strong> do escritório.
         </p>
         <ul className="list-disc pl-5 space-y-1.5">
           <li>
@@ -460,6 +462,13 @@ function TermsBody({ onNavigate }: { onNavigate: (path: string) => void }) {
             Confirmado o pagamento pelo webhook do Asaas, a conta é liberada automaticamente com
             emissão de recibo e preservação integral dos dados já cadastrados durante a
             demonstração gratuita.
+          </li>
+          <li>
+            <strong>Pacotes extras opcionais (aba Plano):</strong> caso o escritório ultrapasse a
+            franquia mensal de áudio ou backups, poderá adquirir pacotes avulsos de áudio que não
+            expiram na virada do mês (+60 min por R$ 29,00 ou +180 min por R$ 69,00) ou a{' '}
+            <strong>Manutenção &amp; Expansão Trimestral opcional</strong> (R$ 50,00 por 90 dias,
+            com +120 min/mês de áudio e +4 backups/mês extras, sem renovação automática forçada).
           </li>
           <li>
             Os honorários cobrados pelo escritório aos seus clientes não passam pela AVATIX: o QR

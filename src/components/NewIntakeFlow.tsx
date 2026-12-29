@@ -11,14 +11,22 @@ import {
   Sparkles,
   BookOpen,
 } from 'lucide-react';
-import { LGPD_TERM_CURRENT, type ClientConsent, type LegalCase } from '../types';
+import {
+  LGPD_TERM_CURRENT,
+  type ClientConsent,
+  type LegalCase,
+  type OfficeUsageSummary,
+} from '../types';
 
 interface NewIntakeFlowProps {
   token: string;
   isDemoMode: boolean;
+  audioRemainingSeconds?: number;
   onCancel: () => void;
   onCreated: (newCase: LegalCase) => void;
   onDemoLimitReached?: (message: string) => void;
+  onOpenPlan?: () => void;
+  onUsageUpdated?: (usage: OfficeUsageSummary) => void;
 }
 
 const SAMPLE_NARRATIVES = [
@@ -39,9 +47,12 @@ const SAMPLE_NARRATIVES = [
 export function NewIntakeFlow({
   token,
   isDemoMode,
+  audioRemainingSeconds,
   onCancel,
   onCreated,
   onDemoLimitReached,
+  onOpenPlan,
+  onUsageUpdated,
 }: NewIntakeFlowProps) {
   const [step, setStep] = useState<1 | 2>(1);
 
@@ -64,10 +75,12 @@ export function NewIntakeFlow({
   const [transcribing, setTranscribing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [audioLimitReached, setAudioLimitReached] = useState(false);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
+  const recordingStartRef = useRef<number>(0);
 
   const handleLoadSample = (sample: (typeof SAMPLE_NARRATIVES)[number]) => {
     setClientName(sample.clientName);
@@ -80,8 +93,32 @@ export function NewIntakeFlow({
     setError(null);
   };
 
-  const transcribeBase64Audio = async (base64Audio: string, mimeType: string, fileName: string) => {
+  const detectAudioFileDuration = (file: File): Promise<number> =>
+    new Promise((resolve) => {
+      try {
+        const objectUrl = URL.createObjectURL(file);
+        const audioEl = document.createElement('audio');
+        audioEl.preload = 'metadata';
+        const done = (val: number) => {
+          URL.revokeObjectURL(objectUrl);
+          resolve(Number.isFinite(val) && val > 0 ? Math.ceil(val) : 0);
+        };
+        audioEl.onloadedmetadata = () => done(audioEl.duration);
+        audioEl.onerror = () => done(0);
+        audioEl.src = objectUrl;
+      } catch {
+        resolve(0);
+      }
+    });
+
+  const transcribeBase64Audio = async (
+    base64Audio: string,
+    mimeType: string,
+    fileName: string,
+    durationSeconds: number
+  ) => {
     setError(null);
+    setAudioLimitReached(false);
     setTranscribing(true);
     try {
       const res = await fetch('/api/intake/transcribe', {
@@ -90,12 +127,21 @@ export function NewIntakeFlow({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ base64Audio, mimeType }),
+        body: JSON.stringify({ base64Audio, mimeType, durationSeconds }),
       });
       const data = await res.json();
       if (!res.ok) {
+        if (data.usage && onUsageUpdated) {
+          onUsageUpdated(data.usage as OfficeUsageSummary);
+        }
+        if (data.code === 'AUDIO_LIMIT_REACHED') {
+          setAudioLimitReached(true);
+        }
         setError(data.error || 'Falha ao transcrever o áudio.');
         return;
+      }
+      if (data.usage && onUsageUpdated) {
+        onUsageUpdated(data.usage as OfficeUsageSummary);
       }
       setAudioFileName(fileName);
       setNarrativeText(data.transcript || '');
@@ -120,6 +166,7 @@ export function NewIntakeFlow({
 
   const handleStartRecording = async () => {
     setError(null);
+    setAudioLimitReached(false);
     if (!navigator.mediaDevices?.getUserMedia) {
       setError('Seu navegador não suporta gravação de microfone. Envie um arquivo de áudio ou cole o texto.');
       return;
@@ -135,15 +182,21 @@ export function NewIntakeFlow({
         stream.getTracks().forEach((t) => t.stop());
         if (timerRef.current) window.clearInterval(timerRef.current);
         setRecording(false);
+        const elapsedSeconds = Math.max(
+          1,
+          Math.ceil((Date.now() - recordingStartRef.current) / 1000)
+        );
         const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
         const b64 = await blobToBase64(blob);
         await transcribeBase64Audio(
           b64,
           blob.type || 'audio/webm',
-          `gravacao_${new Date().toISOString().slice(11, 19).replace(/:/g, '-')}.webm`
+          `gravacao_${new Date().toISOString().slice(11, 19).replace(/:/g, '-')}.webm`,
+          elapsedSeconds
         );
       };
       mediaRecorderRef.current = recorder;
+      recordingStartRef.current = Date.now();
       recorder.start();
       setRecording(true);
       setRecordingSeconds(0);
@@ -168,8 +221,11 @@ export function NewIntakeFlow({
       setError('Arquivo de áudio excede 10 MB.');
       return;
     }
-    const b64 = await blobToBase64(file);
-    await transcribeBase64Audio(b64, file.type || 'audio/mp3', file.name);
+    const [b64, detectedSeconds] = await Promise.all([
+      blobToBase64(file),
+      detectAudioFileDuration(file),
+    ]);
+    await transcribeBase64Audio(b64, file.type || 'audio/mp3', file.name, detectedSeconds);
   };
 
   const handleSubmitCase = async (e: React.FormEvent) => {
@@ -455,6 +511,30 @@ export function NewIntakeFlow({
 
             {inputMode === 'audio' && (
               <div className="p-4 rounded-xl border border-slate-200 bg-slate-50 space-y-4">
+                {typeof audioRemainingSeconds === 'number' && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                    <span>
+                      Saldo de áudio disponível:{' '}
+                      <strong
+                        className={`font-mono-tabular ${
+                          audioRemainingSeconds <= 0 ? 'text-red-700' : 'text-slate-900'
+                        }`}
+                      >
+                        {Math.floor(audioRemainingSeconds / 60)} min {audioRemainingSeconds % 60}s
+                      </strong>
+                    </span>
+                    {onOpenPlan && (
+                      <button
+                        type="button"
+                        onClick={onOpenPlan}
+                        className="font-semibold text-[#162947] hover:underline"
+                      >
+                        Ver pacotes de áudio
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 <div className="flex flex-col sm:flex-row gap-3">
                   {!recording ? (
                     <button
@@ -527,8 +607,17 @@ export function NewIntakeFlow({
             </div>
 
             {error && (
-              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
-                {error}
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <span>{error}</span>
+                {audioLimitReached && onOpenPlan && (
+                  <button
+                    type="button"
+                    onClick={onOpenPlan}
+                    className="px-3 py-1.5 bg-[#162947] text-white font-semibold rounded-lg whitespace-nowrap self-start sm:self-auto"
+                  >
+                    Ver pacotes de áudio
+                  </button>
+                )}
               </div>
             )}
 

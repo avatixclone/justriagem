@@ -25,7 +25,7 @@ const FAQ_ITEMS = [
   },
   {
     q: 'Como funciona o pagamento único de R$ 400?',
-    a: 'Você paga R$ 400,00 uma única vez, sem mensalidade, e libera o uso definitivo para o seu escritório (de 1 a 5 advogados/associados) na plataforma.',
+    a: 'Você paga R$ 400,00 uma única vez, sem mensalidade, e libera o uso definitivo para o seu escritório (1 a 5 advogados/associados), com triagem por texto ilimitada, 30 min/mês de transcrição de áudio e 2 backups/mês incluídos. Se precisar de mais áudio ou backups, há pacotes extras opcionais na aba Plano (avulsos a partir de R$ 29 ou expansão trimestral de R$ 50/3 meses).',
   },
   {
     q: 'O que está incluído na demonstração gratuita?',
@@ -152,10 +152,11 @@ export function LandingPage({
                 <ul className="space-y-2.5 text-sm text-slate-100">
                   {[
                     'Até 5 advogados ou associados no mesmo escritório',
-                    'Transcrição de áudio e triagem sem inventar fatos',
+                    'Texto ilimitado · 30 min/mês de áudio e 2 backups/mês incluídos',
                     'Revisão obrigatória lado a lado com o relato original',
                     'Agenda manual de prazos com alertas em 7, 3 e 1 dia',
                     'Propostas em branco com Pix do escritório e PDF LGPD',
+                    'Pacotes extras de áudio opcionais e sem renovação forçada',
                   ].map((item) => (
                     <li key={item} className="flex items-start gap-2.5">
                       <Check className="w-4 h-4 text-[#B6E246] shrink-0 mt-0.5" />

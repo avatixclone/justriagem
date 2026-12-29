@@ -20,6 +20,8 @@ export type OfficeAccountStatus = 'demo' | 'ativo' | 'bloqueado';
 
 export type PaymentOrderStatus = 'nenhum' | 'pendente' | 'pago' | 'falhou';
 
+export type OrderType = 'license' | 'audio_pack_60' | 'audio_pack_180' | 'quarterly_plan';
+
 export interface Office {
   id: string;
   name: string;
@@ -39,6 +41,30 @@ export interface Office {
   paymentStatus: PaymentOrderStatus;
   paidAt: string | null;
   receiptCode: string | null;
+  usagePeriod?: string; // YYYY-MM (America/Sao_Paulo)
+  monthlyAudioSecondsUsed?: number;
+  monthlyBackupsUsed?: number;
+  extraAudioSecondsBalance?: number; // non-expiring avulso balance
+  maintenanceExpiresAt?: string | null; // ISO expiry for optional quarterly maintenance
+}
+
+export interface OfficeUsageSummary {
+  usagePeriod: string;
+  audioIncludedSeconds: number;
+  audioBaseSeconds: number;
+  audioMaintenanceBonusSeconds: number;
+  audioMonthlyUsedSeconds: number;
+  audioMonthlyRemainingSeconds: number;
+  audioExtraBalanceSeconds: number;
+  audioTotalRemainingSeconds: number;
+  backupsLimit: number;
+  backupsBaseLimit: number;
+  backupsMaintenanceBonus: number;
+  backupsUsed: number;
+  backupsRemaining: number;
+  maintenanceActive: boolean;
+  maintenanceExpiresAt: string | null;
+  isDemoMode: boolean;
 }
 
 export interface LawyerProfile {
@@ -247,6 +273,9 @@ export interface PurchaseOrder {
   receiptCode: string | null;
   processedEventIds: string[];
   confirmationEmailSentAt: string | null;
+  orderType?: OrderType; // omitted in legacy license orders => treated as 'license'
+  description?: string;
+  creditAudioSeconds?: number;
 }
 
 export interface AdminOfficeMetadata {
@@ -283,6 +312,55 @@ export interface AuthSessionResponse {
 }
 
 export const PRODUCT_PRICE_CENTS = 40000;
+
+export const BASE_MONTHLY_AUDIO_MINUTES = 30;
+export const DEMO_AUDIO_MINUTES = 10;
+export const BASE_MONTHLY_BACKUPS = 2;
+export const MAINTENANCE_EXTRA_AUDIO_MINUTES = 120;
+export const MAINTENANCE_EXTRA_BACKUPS = 4;
+export const MAINTENANCE_DURATION_DAYS = 90;
+
+export interface AddonPackageDefinition {
+  id: Exclude<OrderType, 'license'>;
+  name: string;
+  shortLabel: string;
+  description: string;
+  amountCents: number;
+  creditAudioMinutes?: number;
+  durationDays?: number;
+  extraMonthlyAudioMinutes?: number;
+  extraMonthlyBackups?: number;
+}
+
+export const ADDON_PACKAGES: Record<Exclude<OrderType, 'license'>, AddonPackageDefinition> = {
+  audio_pack_60: {
+    id: 'audio_pack_60',
+    name: 'Pacote Extra +60 min de áudio',
+    shortLabel: '+60 min de áudio',
+    description: 'JusTriagem — Pacote Extra +60 min de transcrição de áudio (não expira)',
+    amountCents: 2900,
+    creditAudioMinutes: 60,
+  },
+  audio_pack_180: {
+    id: 'audio_pack_180',
+    name: 'Pacote Extra +180 min de áudio',
+    shortLabel: '+180 min de áudio',
+    description: 'JusTriagem — Pacote Extra +180 min de transcrição de áudio (não expira)',
+    amountCents: 6900,
+    creditAudioMinutes: 180,
+  },
+  quarterly_plan: {
+    id: 'quarterly_plan',
+    name: 'Manutenção & Expansão Trimestral',
+    shortLabel: 'Trimestral (+120 min/mês e +4 backups/mês)',
+    description:
+      'JusTriagem — Manutenção & Expansão Trimestral (90 dias: +120 min/mês de áudio e +4 backups/mês)',
+    amountCents: 5000,
+    durationDays: MAINTENANCE_DURATION_DAYS,
+    extraMonthlyAudioMinutes: MAINTENANCE_EXTRA_AUDIO_MINUTES,
+    extraMonthlyBackups: MAINTENANCE_EXTRA_BACKUPS,
+  },
+};
 
 export const LGPD_TERM_CURRENT = {
   version: 'v1.2',

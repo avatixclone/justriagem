@@ -3,6 +3,7 @@ import {
   CalendarClock,
   CheckCircle2,
   ClipboardList,
+  Package,
   Plus,
   QrCode,
   RefreshCw,
@@ -22,6 +23,8 @@ import type {
   LawyerProfile,
   LegalCase,
   Office,
+  OfficeUsageSummary,
+  OrderType,
   PurchaseOrder,
 } from './types';
 import { LandingPage } from './components/LandingPage';
@@ -33,6 +36,7 @@ import { NewIntakeFlow } from './components/NewIntakeFlow';
 import { CaseDetailWorkspace } from './components/CaseDetailWorkspace';
 import { DeadlinesView } from './components/DeadlinesView';
 import { FeesView } from './components/FeesView';
+import { PlanUsageView } from './components/PlanUsageView';
 import { SecurityComplianceView } from './components/SecurityComplianceView';
 import { LegalPageView, type LegalPageSlug } from './components/LegalPageView';
 import { signOutFirebaseClient, testConnection } from './lib/firebaseClient';
@@ -44,7 +48,7 @@ function resolveLegalPageFromPath(pathname: string): LegalPageSlug | null {
   return null;
 }
 
-type ActiveTab = 'triagem' | 'prazos' | 'honorarios' | 'seguranca';
+type ActiveTab = 'triagem' | 'prazos' | 'honorarios' | 'plano' | 'seguranca';
 
 async function fetchWithRetry(
   url: string,
@@ -116,14 +120,17 @@ export default function App() {
   const [proposals, setProposals] = useState<FeeProposal[]>([]);
   const [accessLogs, setAccessLogs] = useState<AccessLogEntry[]>([]);
   const [latestOrder, setLatestOrder] = useState<PurchaseOrder | null>(null);
+  const [orders, setOrders] = useState<PurchaseOrder[]>([]);
+  const [usage, setUsage] = useState<OfficeUsageSummary | null>(null);
 
   const [loadingWorkspace, setLoadingWorkspace] = useState(false);
   const [syncState, setSyncState] = useState<'idle' | 'ok' | 'error'>('idle');
   const [lastSyncedTime, setLastSyncedTime] = useState<string | null>(null);
   const [syncErrorMessage, setSyncErrorMessage] = useState<string | null>(null);
 
-  // Upgrade Checkout Modal (R$ 400 Asaas)
+  // Checkout Modal (R$ 400 license or add-on audio packs / quarterly expansion)
   const [showUpgradeModal, setShowUpgradeModal] = useState(false);
+  const [checkoutOrderType, setCheckoutOrderType] = useState<OrderType>('license');
   const [upgradeReasonMessage, setUpgradeReasonMessage] = useState<string | undefined>(undefined);
 
   // Filters on Triagem list (cleared automatically on screen/tab transitions)
@@ -157,6 +164,8 @@ export default function App() {
       setProposals(data.proposals ?? []);
       setAccessLogs(data.accessLogs ?? []);
       setLatestOrder(data.latestOrder ?? null);
+      setOrders(data.orders ?? (data.latestOrder ? [data.latestOrder] : []));
+      if (data.usage) setUsage(data.usage as OfficeUsageSummary);
       setSyncState('ok');
       setSyncErrorMessage(null);
       setLastSyncedTime(
@@ -190,6 +199,7 @@ export default function App() {
       setUser(auth.user);
       setOfficeMembers(auth.officeMembers ?? []);
       if (intendedFlow === 'purchase' && auth.office.status !== 'ativo') {
+        setCheckoutOrderType('license');
         setUpgradeReasonMessage(
           'Finalize o pagamento único de R$ 400,00 abaixo para liberar atendimentos ilimitados no seu escritório.'
         );
@@ -228,9 +238,12 @@ export default function App() {
     setProposals([]);
     setAccessLogs([]);
     setLatestOrder(null);
+    setOrders([]);
+    setUsage(null);
     setSelectedCaseId(null);
     setShowNewIntake(false);
     setShowUpgradeModal(false);
+    setCheckoutOrderType('license');
     setSearchQuery('');
     setStatusFilter('todos');
     setActiveTab('triagem');
@@ -272,6 +285,7 @@ export default function App() {
       office.demoCaseLimit > 0 &&
       cases.length >= office.demoCaseLimit
     ) {
+      setCheckoutOrderType('license');
       setUpgradeReasonMessage(
         `Sua demonstração gratuita inclui ${office.demoCaseLimit} atendimento completo (já cadastrado abaixo). Libere a licença definitiva (R$ 400, pagamento único) mantendo seus dados salvos.`
       );
@@ -386,6 +400,7 @@ export default function App() {
           <NewIntakeFlow
             token={session.token}
             isDemoMode={isDemoMode}
+            audioRemainingSeconds={usage?.audioTotalRemainingSeconds}
             onCancel={() => {
               setShowNewIntake(false);
               setSearchQuery('');
@@ -400,9 +415,17 @@ export default function App() {
             }}
             onDemoLimitReached={(msg) => {
               setShowNewIntake(false);
+              setCheckoutOrderType('license');
               setUpgradeReasonMessage(msg);
               setShowUpgradeModal(true);
             }}
+            onOpenPlan={() => {
+              setShowNewIntake(false);
+              setSelectedCaseId(null);
+              setActiveTab('plano');
+              fetchWorkspace(session.token);
+            }}
+            onUsageUpdated={(nextUsage) => setUsage(nextUsage)}
           />
         );
       }
@@ -689,6 +712,44 @@ export default function App() {
       );
     }
 
+    if (activeTab === 'plano') {
+      const effectiveUsage: OfficeUsageSummary = usage ?? {
+        usagePeriod: new Date().toISOString().slice(0, 7),
+        audioIncludedSeconds: (isDemoMode ? 10 : 30) * 60,
+        audioBaseSeconds: (isDemoMode ? 10 : 30) * 60,
+        audioMaintenanceBonusSeconds: 0,
+        audioMonthlyUsedSeconds: 0,
+        audioMonthlyRemainingSeconds: (isDemoMode ? 10 : 30) * 60,
+        audioExtraBalanceSeconds: 0,
+        audioTotalRemainingSeconds: (isDemoMode ? 10 : 30) * 60,
+        backupsLimit: isDemoMode ? 1 : 2,
+        backupsBaseLimit: isDemoMode ? 1 : 2,
+        backupsMaintenanceBonus: 0,
+        backupsUsed: 0,
+        backupsRemaining: isDemoMode ? 1 : 2,
+        maintenanceActive: false,
+        maintenanceExpiresAt: null,
+        isDemoMode,
+      };
+      return (
+        <PlanUsageView
+          token={session.token}
+          office={office}
+          usage={effectiveUsage}
+          orders={orders}
+          onOpenCheckout={(type, reason) => {
+            setCheckoutOrderType(type);
+            setUpgradeReasonMessage(reason);
+            setShowUpgradeModal(true);
+          }}
+          onBackupCompleted={() => {
+            markSavedNow();
+            fetchWorkspace(session.token);
+          }}
+        />
+      );
+    }
+
     return (
       <SecurityComplianceView
         token={session.token}
@@ -704,6 +765,7 @@ export default function App() {
           markSavedNow();
         }}
         onOpenUpgrade={() => {
+          setCheckoutOrderType('license');
           setUpgradeReasonMessage(undefined);
           setShowUpgradeModal(true);
         }}
@@ -739,6 +801,12 @@ export default function App() {
       label: 'Honorários & Pix',
       mobileLabel: 'Pix',
       icon: QrCode,
+    },
+    {
+      id: 'plano',
+      label: 'Plano & Pacotes',
+      mobileLabel: 'Plano',
+      icon: Package,
     },
     {
       id: 'seguranca',
@@ -872,6 +940,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
+                setCheckoutOrderType('license');
                 setUpgradeReasonMessage(undefined);
                 setShowUpgradeModal(true);
               }}
@@ -891,7 +960,7 @@ export default function App() {
       {/* Mobile Bottom Tab Bar */}
       <nav
         aria-label="Navegação principal"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-16 pb-safe bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-4 items-center"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-16 pb-safe bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-5 items-center"
       >
         {navItems.map((item) => {
           const Icon = item.icon;
@@ -914,17 +983,37 @@ export default function App() {
         })}
       </nav>
 
-      {/* R$ 400 Asaas Upgrade Modal */}
+      {/* Asaas Checkout Modal (License R$ 400 / Audio Packs / Quarterly Expansion) */}
       {showUpgradeModal && (
         <UpgradeCheckoutModal
           token={session.token}
           office={office}
+          orderType={checkoutOrderType}
           reasonMessage={upgradeReasonMessage}
           onClose={() => setShowUpgradeModal(false)}
-          onUpgraded={(updatedOffice, paidOrder) => {
+          onUpgraded={(updatedOffice, paidOrder, updatedUsage) => {
             setOffice(updatedOffice);
-            if (paidOrder) setLatestOrder(paidOrder);
-            setSession((prev) => (prev ? { ...prev, isDemoMode: false, office: updatedOffice } : prev));
+            if (paidOrder) {
+              setLatestOrder(paidOrder);
+              setOrders((prev) => {
+                const exists = prev.some((o) => o.id === paidOrder.id);
+                return exists
+                  ? prev.map((o) => (o.id === paidOrder.id ? paidOrder : o))
+                  : [paidOrder, ...prev];
+              });
+            }
+            if (updatedUsage) {
+              setUsage(updatedUsage);
+            }
+            setSession((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    isDemoMode: updatedOffice.status === 'demo',
+                    office: updatedOffice,
+                  }
+                : prev
+            );
             markSavedNow();
           }}
         />

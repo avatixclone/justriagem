@@ -297,35 +297,49 @@ export function downloadPurchaseReceiptPdf(office: Office, order?: PurchaseOrder
     style: 'currency',
     currency: 'BRL',
   });
+  const isLicense = !order?.orderType || order.orderType === 'license';
+  const productLine = isLicense
+    ? 'JusTriagem - Licenca Definitiva do Escritorio (1 a 5 usuarios, texto ilimitado, 30 min/mes de audio e 2 backups/mes)'
+    : order?.description || 'JusTriagem - Pacote Adicional';
+  const billingKindLine = isLicense
+    ? `${amountText} (pagamento unico, sem mensalidade)`
+    : order?.orderType === 'quarterly_plan'
+      ? `${amountText} (expansao trimestral opcional de 90 dias, sem cobranca automatica)`
+      : `${amountText} (compra avulsa unica, sem expiracao)`;
 
-  const blob = buildPdfBlob('JusTriagem (AVATIX) - Recibo de Compra de Licenca', [
-    {
-      heading: 'Identificacao do Recibo',
-      lines: [
-        `Codigo do recibo: ${receiptCode}`,
-        `Produto: JusTriagem - Licenca Definitiva do Escritorio (1 a 5 usuarios)`,
-        `Valor pago: ${amountText} (pagamento unico, sem mensalidade)`,
-        `Data da confirmacao: ${new Date(paidDate).toLocaleString('pt-BR')}`,
-      ],
-    },
-    {
-      heading: 'Dados do Escritorio Licenciado',
-      lines: [
-        `Escritorio: ${office.name}`,
-        `E-mail titular: ${office.ownerEmail}`,
-        `CPF/CNPJ informado: ${office.ownerDocument || 'Nao informado'}`,
-        `Status da licenca: ${office.status === 'ativo' ? 'Ativa (definitiva)' : office.status}`,
-      ],
-    },
-    {
-      heading: 'Fornecedor e Suporte',
-      lines: [
-        'AVATIX - JusTriagem',
-        'Contato comercial e suporte: comercial@avatix.com.br',
-        'Aviso: A ferramenta apoia a triagem juridica e nao substitui o(a) advogado(a) nem calcula prazos processuais.',
-      ],
-    },
-  ]);
+  const blob = buildPdfBlob(
+    isLicense
+      ? 'JusTriagem (AVATIX) - Recibo de Compra de Licenca'
+      : 'JusTriagem (AVATIX) - Recibo de Pacote Adicional',
+    [
+      {
+        heading: 'Identificacao do Recibo',
+        lines: [
+          `Codigo do recibo: ${receiptCode}`,
+          `Produto: ${productLine}`,
+          `Valor pago: ${billingKindLine}`,
+          `Data da confirmacao: ${new Date(paidDate).toLocaleString('pt-BR')}`,
+        ],
+      },
+      {
+        heading: 'Dados do Escritorio Licenciado',
+        lines: [
+          `Escritorio: ${office.name}`,
+          `E-mail titular: ${office.ownerEmail}`,
+          `CPF/CNPJ informado: ${office.ownerDocument || 'Nao informado'}`,
+          `Status da licenca: ${office.status === 'ativo' ? 'Ativa (definitiva)' : office.status}`,
+        ],
+      },
+      {
+        heading: 'Fornecedor e Suporte',
+        lines: [
+          'AVATIX - JusTriagem',
+          'Contato comercial e suporte: comercial@avatix.com.br',
+          'Aviso: A ferramenta apoia a triagem juridica e nao substitui o(a) advogado(a) nem calcula prazos processuais.',
+        ],
+      },
+    ]
+  );
 
   triggerDownload(blob, `recibo-justriagem-${receiptCode.toLowerCase()}.pdf`);
 }

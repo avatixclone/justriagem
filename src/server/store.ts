@@ -11,9 +11,20 @@ import type {
   LegalCase,
   Office,
   OfficeAccountStatus,
+  OfficeUsageSummary,
+  OrderType,
   PurchaseOrder,
 } from '../types.ts';
-import { LGPD_TERM_CURRENT } from '../types.ts';
+import {
+  ADDON_PACKAGES,
+  BASE_MONTHLY_AUDIO_MINUTES,
+  BASE_MONTHLY_BACKUPS,
+  DEMO_AUDIO_MINUTES,
+  LGPD_TERM_CURRENT,
+  MAINTENANCE_DURATION_DAYS,
+  MAINTENANCE_EXTRA_AUDIO_MINUTES,
+  MAINTENANCE_EXTRA_BACKUPS,
+} from '../types.ts';
 import { decryptText, encryptText, type EncryptedBlob } from './crypto.ts';
 import { getFirebaseAdminFirestore } from './firebaseAdmin.ts';
 import { createFirestoreDbAdapter, type StoreDbAdapter } from './storeAdapter.ts';
@@ -1272,26 +1283,250 @@ export async function updateTeamMemberInOffice(params: {
   return stripPrivateUserFields(updated);
 }
 
+// ---------- Monthly Quotas (Audio & Office Backups) ----------
+
+export function getCurrentUsagePeriod(now: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+    month: '2-digit',
+  }).formatToParts(now);
+  const year = parts.find((p) => p.type === 'year')?.value ?? String(now.getUTCFullYear());
+  const month =
+    parts.find((p) => p.type === 'month')?.value ?? String(now.getUTCMonth() + 1).padStart(2, '0');
+  return `${year}-${month}`;
+}
+
+export function normalizeOfficeQuota(
+  office: Office,
+  now: Date = new Date()
+): { office: Office; summary: OfficeUsageSummary; periodChanged: boolean } {
+  const currentPeriod = getCurrentUsagePeriod(now);
+  const periodChanged = office.usagePeriod !== currentPeriod;
+  const monthlyAudioSecondsUsed = periodChanged
+    ? 0
+    : Math.max(0, Math.floor(office.monthlyAudioSecondsUsed ?? 0));
+  const monthlyBackupsUsed = periodChanged
+    ? 0
+    : Math.max(0, Math.floor(office.monthlyBackupsUsed ?? 0));
+  const extraAudioSecondsBalance = Math.max(0, Math.floor(office.extraAudioSecondsBalance ?? 0));
+  const maintenanceExpiresAt = office.maintenanceExpiresAt ?? null;
+  const maintenanceActive = Boolean(
+    office.status === 'ativo' &&
+      maintenanceExpiresAt &&
+      Date.parse(maintenanceExpiresAt) > now.getTime()
+  );
+
+  const isDemoMode = office.status === 'demo';
+  const audioBaseMinutes = isDemoMode ? DEMO_AUDIO_MINUTES : BASE_MONTHLY_AUDIO_MINUTES;
+  const audioBaseSeconds = audioBaseMinutes * 60;
+  const audioMaintenanceBonusSeconds = maintenanceActive
+    ? MAINTENANCE_EXTRA_AUDIO_MINUTES * 60
+    : 0;
+  const audioIncludedSeconds = audioBaseSeconds + audioMaintenanceBonusSeconds;
+  const audioMonthlyRemainingSeconds = Math.max(0, audioIncludedSeconds - monthlyAudioSecondsUsed);
+  const audioTotalRemainingSeconds = audioMonthlyRemainingSeconds + extraAudioSecondsBalance;
+
+  const backupsBaseLimit = isDemoMode ? 1 : BASE_MONTHLY_BACKUPS;
+  const backupsMaintenanceBonus = maintenanceActive ? MAINTENANCE_EXTRA_BACKUPS : 0;
+  const backupsLimit = backupsBaseLimit + backupsMaintenanceBonus;
+  const backupsRemaining = Math.max(0, backupsLimit - monthlyBackupsUsed);
+
+  const normalizedOffice: Office = {
+    ...office,
+    usagePeriod: currentPeriod,
+    monthlyAudioSecondsUsed,
+    monthlyBackupsUsed,
+    extraAudioSecondsBalance,
+    maintenanceExpiresAt,
+  };
+
+  const summary: OfficeUsageSummary = {
+    usagePeriod: currentPeriod,
+    audioIncludedSeconds,
+    audioBaseSeconds,
+    audioMaintenanceBonusSeconds,
+    audioMonthlyUsedSeconds: monthlyAudioSecondsUsed,
+    audioMonthlyRemainingSeconds,
+    audioExtraBalanceSeconds: extraAudioSecondsBalance,
+    audioTotalRemainingSeconds,
+    backupsLimit,
+    backupsBaseLimit,
+    backupsMaintenanceBonus,
+    backupsUsed: monthlyBackupsUsed,
+    backupsRemaining,
+    maintenanceActive,
+    maintenanceExpiresAt,
+    isDemoMode,
+  };
+
+  return { office: normalizedOffice, summary, periodChanged };
+}
+
+export function buildOfficeUsageSummary(office: Office, now: Date = new Date()): OfficeUsageSummary {
+  return normalizeOfficeQuota(office, now).summary;
+}
+
+export async function consumeOfficeAudioSeconds(
+  officeId: string,
+  seconds: number,
+  now: Date = new Date()
+): Promise<{ ok: boolean; office: Office; summary: OfficeUsageSummary; deductedFromExtra: number }> {
+  const existing = await getOfficeById(officeId);
+  if (!existing) {
+    throw new Error('Escritório não encontrado.');
+  }
+  const { office: norm, summary } = normalizeOfficeQuota(existing, now);
+  const toCharge = Math.max(1, Math.ceil(seconds));
+
+  const fromMonthly = Math.min(summary.audioMonthlyRemainingSeconds, toCharge);
+  const remainingAfterMonthly = toCharge - fromMonthly;
+  const fromExtra = Math.min(summary.audioExtraBalanceSeconds, remainingAfterMonthly);
+
+  const updatedOffice: Office = {
+    ...norm,
+    monthlyAudioSecondsUsed: (norm.monthlyAudioSecondsUsed ?? 0) + fromMonthly,
+    extraAudioSecondsBalance: Math.max(0, (norm.extraAudioSecondsBalance ?? 0) - fromExtra),
+  };
+
+  await updateOffice(updatedOffice);
+  return {
+    ok: remainingAfterMonthly <= summary.audioExtraBalanceSeconds,
+    office: updatedOffice,
+    summary: buildOfficeUsageSummary(updatedOffice, now),
+    deductedFromExtra: fromExtra,
+  };
+}
+
+export async function exportOfficeBackupAndConsumeQuota(
+  officeId: string,
+  lawyer: LawyerProfile,
+  now: Date = new Date()
+): Promise<{
+  error?: string;
+  code?: 'BACKUP_LIMIT_REACHED';
+  summary?: OfficeUsageSummary;
+  backupId?: string;
+  snapshot?: Record<string, unknown>;
+}> {
+  const existing = await getOfficeById(officeId);
+  if (!existing) {
+    return { error: 'Escritório não encontrado.' };
+  }
+
+  const { office: norm, summary } = normalizeOfficeQuota(existing, now);
+  if (summary.backupsRemaining <= 0) {
+    return {
+      code: 'BACKUP_LIMIT_REACHED',
+      summary,
+      error: `Você atingiu o limite de ${summary.backupsLimit} backup(s) do escritório neste mês (${summary.usagePeriod}). Contrate a Manutenção & Expansão Trimestral na aba Plano para liberar +${MAINTENANCE_EXTRA_BACKUPS} backups/mês.`,
+    };
+  }
+
+  const db = getDb();
+  const [rawCases, deadlines, feeProposals, consentRecords, accessLogs] = await Promise.all([
+    db.queryDocs<StoredLegalCaseDoc>(COLLECTIONS.cases, {
+      filters: [{ field: 'officeId', op: '==', value: officeId }],
+    }),
+    db.queryDocs<ConfirmedDeadline>(COLLECTIONS.deadlines, {
+      filters: [{ field: 'officeId', op: '==', value: officeId }],
+    }),
+    db.queryDocs<FeeProposal>(COLLECTIONS.feeProposals, {
+      filters: [{ field: 'officeId', op: '==', value: officeId }],
+    }),
+    db.queryDocs<ConsentRecord>(COLLECTIONS.consentRecords, {
+      filters: [{ field: 'officeId', op: '==', value: officeId }],
+    }),
+    db.queryDocs<AccessLogEntry>(COLLECTIONS.accessLogs, {
+      filters: [{ field: 'officeId', op: '==', value: officeId }],
+    }),
+  ]);
+
+  const updatedOffice: Office = {
+    ...norm,
+    monthlyBackupsUsed: (norm.monthlyBackupsUsed ?? 0) + 1,
+  };
+  await updateOffice(updatedOffice);
+
+  const backupId = `bkp-off-${now.toISOString().slice(0, 10)}-${crypto.randomUUID().slice(0, 6)}`;
+  await appendAccessLog({
+    officeId,
+    userId: lawyer.id,
+    userName: lawyer.name,
+    action: `Gerou backup completo do escritório (${backupId} — ${updatedOffice.monthlyBackupsUsed}/${summary.backupsLimit} no mês)`,
+    targetType: 'lgpd',
+    targetId: backupId,
+    targetLabel: updatedOffice.name,
+  });
+
+  const nextSummary = buildOfficeUsageSummary(updatedOffice, now);
+  const decryptedCases = rawCases.map(decodeCaseDoc);
+
+  return {
+    backupId,
+    summary: nextSummary,
+    snapshot: {
+      format: 'justriagem-office-backup-v1',
+      backupId,
+      exportedAt: now.toISOString(),
+      usagePeriod: nextSummary.usagePeriod,
+      exportedBy: `${lawyer.name} (${lawyer.email})`,
+      office: {
+        id: updatedOffice.id,
+        name: updatedOffice.name,
+        ownerEmail: updatedOffice.ownerEmail,
+        city: updatedOffice.city,
+        status: updatedOffice.status,
+      },
+      counts: {
+        cases: decryptedCases.length,
+        deadlines: deadlines.length,
+        feeProposals: feeProposals.length,
+        consentRecords: consentRecords.length,
+        accessLogs: accessLogs.length,
+      },
+      data: {
+        cases: decryptedCases,
+        deadlines,
+        feeProposals,
+        consentRecords,
+        accessLogs,
+      },
+    },
+  };
+}
+
 // ---------- Billing & Asaas Orders (Idempotent Activation) ----------
 
-export async function getLatestOrderByOffice(officeId: string): Promise<PurchaseOrder | null> {
-  const list = await getDb().queryDocs<PurchaseOrder>(COLLECTIONS.payments, {
+export async function getOrdersByOffice(officeId: string): Promise<PurchaseOrder[]> {
+  return getDb().queryDocs<PurchaseOrder>(COLLECTIONS.payments, {
     filters: [{ field: 'officeId', op: '==', value: officeId }],
     orderBy: [{ field: 'createdAt', direction: 'desc' }],
-    limit: 1,
+    limit: 50,
   });
+}
+
+export async function getLatestOrderByOffice(officeId: string): Promise<PurchaseOrder | null> {
+  const list = await getOrdersByOffice(officeId);
   return list[0] ?? null;
 }
 
-export async function getPendingOrderByOffice(officeId: string): Promise<PurchaseOrder | null> {
+export async function getPendingOrderByOffice(
+  officeId: string,
+  orderType: OrderType = 'license'
+): Promise<PurchaseOrder | null> {
   const list = await getDb().queryDocs<PurchaseOrder>(COLLECTIONS.payments, {
     filters: [
       { field: 'officeId', op: '==', value: officeId },
       { field: 'status', op: '==', value: 'pendente' },
     ],
-    limit: 1,
   });
-  return list[0] ?? null;
+  return (
+    list.find((ord) => {
+      const normalizedType: OrderType = ord.orderType ?? 'license';
+      return normalizedType === orderType;
+    }) ?? null
+  );
 }
 
 export async function savePurchaseOrder(order: PurchaseOrder): Promise<void> {
@@ -1332,11 +1567,14 @@ export async function activateOfficeFromOrderIdempotent(params: {
   }
 
   const db = getDb();
-  const now = new Date().toISOString();
+  const nowDate = new Date();
+  const now = nowDate.toISOString();
+  const effectiveOrderType: OrderType = order.orderType ?? 'license';
   const receiptCode = order.receiptCode || `REC-${order.id.slice(-6).toUpperCase()}`;
 
   const updatedOrder: PurchaseOrder = {
     ...order,
+    orderType: effectiveOrderType,
     status: 'pago',
     paidAt: now,
     receiptCode,
@@ -1346,6 +1584,7 @@ export async function activateOfficeFromOrderIdempotent(params: {
 
   const office = await getOfficeById(order.officeId);
   let updatedOffice: Office | null = null;
+  let logAction = '';
 
   const ops: Array<{
     type: 'set';
@@ -1363,45 +1602,76 @@ export async function activateOfficeFromOrderIdempotent(params: {
   ];
 
   if (office) {
-    updatedOffice = {
-      ...office,
-      status: 'ativo',
-      planLabel: 'Licença definitiva (R$ 400)',
-      statusReason: 'Pagamento único confirmado via Asaas',
-      demoCaseLimit: -1,
-      paymentStatus: 'pago',
-      paidAt: now,
-      receiptCode,
-    };
-    ops.push({
-      type: 'set',
-      collection: COLLECTIONS.offices,
-      id: updatedOffice.id,
-      data: updatedOffice as unknown as Record<string, unknown>,
-    });
+    const { office: norm } = normalizeOfficeQuota(office, nowDate);
 
-    const officeSessions = await db.queryDocs<StoredSessionDoc>(COLLECTIONS.sessions, {
-      filters: [{ field: 'officeId', op: '==', value: updatedOffice.id }],
-    });
-    for (const sess of officeSessions) {
+    if (effectiveOrderType === 'license') {
+      updatedOffice = {
+        ...norm,
+        status: 'ativo',
+        planLabel: 'Licença definitiva (R$ 400)',
+        statusReason: 'Pagamento único confirmado via Asaas',
+        demoCaseLimit: -1,
+        paymentStatus: 'pago',
+        paidAt: now,
+        receiptCode,
+      };
+      logAction = `Licença definitiva liberada automaticamente (Recibo ${receiptCode}) — e-mail de confirmação registrado para ${updatedOffice.ownerEmail}`;
+
+      const officeSessions = await db.queryDocs<StoredSessionDoc>(COLLECTIONS.sessions, {
+        filters: [{ field: 'officeId', op: '==', value: updatedOffice.id }],
+      });
+      for (const sess of officeSessions) {
+        ops.push({
+          type: 'set',
+          collection: COLLECTIONS.sessions,
+          id: sess.tokenHash,
+          data: { isDemoMode: false },
+          merge: true,
+        });
+      }
+    } else if (effectiveOrderType === 'audio_pack_60' || effectiveOrderType === 'audio_pack_180') {
+      const pkg = ADDON_PACKAGES[effectiveOrderType];
+      const creditSeconds =
+        order.creditAudioSeconds ?? (pkg.creditAudioMinutes ?? 0) * 60;
+      const creditMinutes = Math.round(creditSeconds / 60);
+      updatedOffice = {
+        ...norm,
+        extraAudioSecondsBalance: (norm.extraAudioSecondsBalance ?? 0) + creditSeconds,
+      };
+      logAction = `Pacote extra +${creditMinutes} min de áudio creditado automaticamente (Recibo ${receiptCode})`;
+    } else if (effectiveOrderType === 'quarterly_plan') {
+      const currentExpiryMs =
+        norm.maintenanceExpiresAt && Date.parse(norm.maintenanceExpiresAt) > nowDate.getTime()
+          ? Date.parse(norm.maintenanceExpiresAt)
+          : nowDate.getTime();
+      const newExpiryIso = new Date(
+        currentExpiryMs + MAINTENANCE_DURATION_DAYS * 86_400_000
+      ).toISOString();
+      updatedOffice = {
+        ...norm,
+        maintenanceExpiresAt: newExpiryIso,
+      };
+      logAction = `Manutenção & Expansão Trimestral ativada por ${MAINTENANCE_DURATION_DAYS} dias (até ${new Date(newExpiryIso).toLocaleDateString('pt-BR')}) — Recibo ${receiptCode}`;
+    }
+
+    if (updatedOffice) {
       ops.push({
         type: 'set',
-        collection: COLLECTIONS.sessions,
-        id: sess.tokenHash,
-        data: { isDemoMode: false },
-        merge: true,
+        collection: COLLECTIONS.offices,
+        id: updatedOffice.id,
+        data: updatedOffice as unknown as Record<string, unknown>,
       });
     }
   }
 
   await db.runBatch(ops);
 
-  if (updatedOffice) {
+  if (updatedOffice && logAction) {
     await appendAccessLog({
       officeId: updatedOffice.id,
       userId: 'sistema-asaas',
       userName: 'Sistema de Cobrança (Asaas)',
-      action: `Licença definitiva liberada automaticamente (Recibo ${receiptCode}) — e-mail de confirmação registrado para ${updatedOffice.ownerEmail}`,
+      action: logAction,
       targetType: 'billing',
       targetId: updatedOrder.id,
       targetLabel: updatedOffice.name,
@@ -1432,9 +1702,12 @@ export async function markOrderFailedFromWebhook(params: {
   };
   await savePurchaseOrder(updatedOrder);
 
-  const office = await getOfficeById(order.officeId);
-  if (office && office.status !== 'ativo') {
-    await updateOffice({ ...office, paymentStatus: 'falhou' });
+  const isLicense = !order.orderType || order.orderType === 'license';
+  if (isLicense) {
+    const office = await getOfficeById(order.officeId);
+    if (office && office.status !== 'ativo') {
+      await updateOffice({ ...office, paymentStatus: 'falhou' });
+    }
   }
 }
 

@@ -52,6 +52,7 @@ export async function createAsaasSinglePaymentCheckout(params: {
   ownerCpfCnpj: string;
   amountCents: number;
   externalReference: string;
+  description?: string;
 }): Promise<AsaasCheckoutResult> {
   const baseUrl = getAsaasBaseUrl();
   const headers = getAsaasHeaders();
@@ -94,7 +95,7 @@ export async function createAsaasSinglePaymentCheckout(params: {
     customerId = custJson.id;
   }
 
-  // 2. Create single R$ 400.00 payment (UNDEFINED lets Asaas checkout offer Pix and Card per account settings)
+  // 2. Create single payment (UNDEFINED lets Asaas checkout offer Pix and Card per account settings)
   const dueDate = new Date(Date.now() + 3 * 86_400_000).toISOString().slice(0, 10);
   const payRes = await fetch(`${baseUrl}/payments`, {
     method: 'POST',
@@ -104,7 +105,9 @@ export async function createAsaasSinglePaymentCheckout(params: {
       billingType: 'UNDEFINED',
       value: Number((params.amountCents / 100).toFixed(2)),
       dueDate,
-      description: 'JusTriagem — Licença definitiva (pagamento único, sem mensalidade)',
+      description:
+        params.description ||
+        'JusTriagem — Licença definitiva (pagamento único, sem mensalidade)',
       externalReference: params.externalReference,
     }),
   });

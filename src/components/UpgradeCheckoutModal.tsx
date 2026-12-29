@@ -9,76 +9,113 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import { PRODUCT_PRICE_CENTS, type Office, type PurchaseOrder } from '../types';
+import {
+  ADDON_PACKAGES,
+  PRODUCT_PRICE_CENTS,
+  type Office,
+  type OfficeUsageSummary,
+  type OrderType,
+  type PurchaseOrder,
+} from '../types';
 import { formatCurrencyBRL } from '../utils/pix';
 import { downloadPurchaseReceiptPdf } from '../utils/pdfExport';
 
 interface UpgradeCheckoutModalProps {
   token: string;
   office: Office;
+  orderType?: OrderType;
   reasonMessage?: string;
   onClose: () => void;
-  onUpgraded: (updatedOffice: Office, paidOrder: PurchaseOrder | null) => void;
+  onUpgraded: (
+    updatedOffice: Office,
+    paidOrder: PurchaseOrder | null,
+    updatedUsage?: OfficeUsageSummary
+  ) => void;
 }
 
 export function UpgradeCheckoutModal({
   token,
   office,
+  orderType = 'license',
   reasonMessage,
   onClose,
   onUpgraded,
 }: UpgradeCheckoutModalProps) {
+  const isLicense = orderType === 'license';
+  const addonDef = isLicense ? null : ADDON_PACKAGES[orderType];
+  const priceCents = addonDef ? addonDef.amountCents : PRODUCT_PRICE_CENTS;
+  const priceText = formatCurrencyBRL(priceCents);
+  const titleText = isLicense
+    ? `Liberar ${office.name} — ${priceText}`
+    : `${addonDef!.name} — ${priceText}`;
+  const eyebrowText = isLicense
+    ? 'Licença definitiva · Pagamento único'
+    : orderType === 'quarterly_plan'
+      ? 'Expansão opcional · 90 dias sem cobrança automática'
+      : 'Pacote extra avulso · Não expira';
+
   const [cpfCnpj, setCpfCnpj] = useState(office.ownerDocument || '');
   const [order, setOrder] = useState<PurchaseOrder | null>(null);
   const [loading, setLoading] = useState(false);
   const [checking, setChecking] = useState(false);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [paidOffice, setPaidOffice] = useState<Office | null>(
-    office.status === 'ativo' ? office : null
+  const [confirmedOffice, setConfirmedOffice] = useState<Office | null>(
+    isLicense && office.status === 'ativo' ? office : null
   );
 
-  // Check if an order already exists when opening modal
+  // Check if a pending order for this orderType already exists when opening modal
   useEffect(() => {
     let active = true;
-    fetch('/api/billing/status', {
+    const query = `?orderType=${encodeURIComponent(orderType)}`;
+    fetch(`/api/billing/status${query}`, {
       headers: { Authorization: `Bearer ${token}` },
     })
       .then((r) => r.json())
       .then((data) => {
         if (!active) return;
-        if (data.order) setOrder(data.order as PurchaseOrder);
-        if (data.office?.status === 'ativo') {
-          setPaidOffice(data.office as Office);
-          onUpgraded(data.office as Office, data.order ?? null);
+        const found = data.order as PurchaseOrder | null;
+        if (found) {
+          if (isLicense || found.status === 'pendente') {
+            setOrder(found);
+          }
+        }
+        if (isLicense && data.office?.status === 'ativo') {
+          setConfirmedOffice(data.office as Office);
+          onUpgraded(data.office as Office, found ?? null, data.usage);
         }
       })
       .catch(() => {});
     return () => {
       active = false;
     };
-  }, [token, onUpgraded]);
+  }, [token, orderType, isLicense, onUpgraded]);
 
   // Gentle auto-poll while order is pending
   useEffect(() => {
-    if (!order || order.status !== 'pendente' || paidOffice) return;
+    if (!order || order.status !== 'pendente' || confirmedOffice) return;
     const id = window.setInterval(async () => {
       try {
-        const res = await fetch('/api/billing/status', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
+        const res = await fetch(
+          `/api/billing/status?orderId=${encodeURIComponent(order.id)}`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
         const data = await res.json();
-        if (data.order) setOrder(data.order as PurchaseOrder);
-        if (data.office?.status === 'ativo') {
-          setPaidOffice(data.office as Office);
-          onUpgraded(data.office as Office, data.order ?? null);
+        const latest = data.order as PurchaseOrder | null;
+        if (latest) setOrder(latest);
+        const paidNow = isLicense
+          ? data.office?.status === 'ativo'
+          : latest?.status === 'pago';
+        if (paidNow && data.office) {
+          setConfirmedOffice(data.office as Office);
+          onUpgraded(data.office as Office, latest ?? null, data.usage);
         }
       } catch {
         // ignore transient poll error
       }
     }, 5000);
     return () => window.clearInterval(id);
-  }, [order, paidOffice, token, onUpgraded]);
+  }, [order, confirmedOffice, token, isLicense, onUpgraded]);
 
   const handleGenerateCheckout = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -91,7 +128,7 @@ export function UpgradeCheckoutModal({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ ownerCpfCnpj: cpfCnpj.trim() }),
+        body: JSON.stringify({ ownerCpfCnpj: cpfCnpj.trim(), orderType }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -100,7 +137,7 @@ export function UpgradeCheckoutModal({
       }
       setOrder(data.order as PurchaseOrder);
     } catch {
-      setError('Erro de conexão ao gerar cobrança de R$ 400.');
+      setError(`Erro de conexão ao gerar cobrança de ${priceText}.`);
     } finally {
       setLoading(false);
     }
@@ -110,16 +147,25 @@ export function UpgradeCheckoutModal({
     setChecking(true);
     setError(null);
     try {
-      const res = await fetch('/api/billing/status', {
+      const query = order
+        ? `?orderId=${encodeURIComponent(order.id)}`
+        : `?orderType=${encodeURIComponent(orderType)}`;
+      const res = await fetch(`/api/billing/status${query}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
       const data = await res.json();
-      if (data.order) setOrder(data.order as PurchaseOrder);
-      if (data.office?.status === 'ativo') {
-        setPaidOffice(data.office as Office);
-        onUpgraded(data.office as Office, data.order ?? null);
+      const latest = data.order as PurchaseOrder | null;
+      if (latest) setOrder(latest);
+      const paidNow = isLicense
+        ? data.office?.status === 'ativo'
+        : latest?.status === 'pago';
+      if (paidNow && data.office) {
+        setConfirmedOffice(data.office as Office);
+        onUpgraded(data.office as Office, latest ?? null, data.usage);
       } else {
-        setError('Pagamento ainda aguardando confirmação do Asaas. Se acabou de pagar via Pix, aguarde alguns segundos.');
+        setError(
+          'Pagamento ainda aguardando confirmação do Asaas. Se acabou de pagar via Pix, aguarde alguns segundos.'
+        );
       }
     } catch {
       setError('Falha de conexão ao consultar status do pagamento.');
@@ -145,11 +191,9 @@ export function UpgradeCheckoutModal({
         <div className="flex items-start justify-between gap-3">
           <div>
             <div className="text-xs font-semibold uppercase tracking-wider text-[#162947]">
-              Licença definitiva · Pagamento único
+              {eyebrowText}
             </div>
-            <h3 className="text-lg font-bold text-slate-900 mt-0.5">
-              Liberar {office.name} — {formatCurrencyBRL(PRODUCT_PRICE_CENTS)}
-            </h3>
+            <h3 className="text-lg font-bold text-slate-900 mt-0.5">{titleText}</h3>
           </div>
           <button
             type="button"
@@ -161,23 +205,36 @@ export function UpgradeCheckoutModal({
           </button>
         </div>
 
-        {paidOffice ? (
+        {confirmedOffice ? (
           <div className="space-y-4">
             <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 space-y-2">
               <div className="flex items-center gap-2 font-bold text-sm">
                 <CheckCircle2 className="w-5 h-5 text-emerald-700" />
-                <span>Licença definitiva confirmada!</span>
+                <span>
+                  {isLicense
+                    ? 'Licença definitiva confirmada!'
+                    : orderType === 'quarterly_plan'
+                      ? 'Manutenção & Expansão Trimestral ativada!'
+                      : 'Pacote extra de áudio creditado!'}
+                </span>
               </div>
               <p className="text-xs leading-relaxed">
-                Todos os atendimentos, revisões, prazos e propostas cadastrados na demonstração
-                foram preservados nesta conta definitiva. Recibo:{' '}
-                <strong className="font-mono-tabular">{paidOffice.receiptCode}</strong>.
+                {isLicense
+                  ? 'Todos os atendimentos, revisões, prazos e propostas cadastrados na demonstração foram preservados nesta conta definitiva.'
+                  : orderType === 'quarterly_plan'
+                    ? 'Seu escritório agora conta com +120 min/mês de áudio e +4 backups/mês extras durante 90 dias.'
+                    : `Os +${addonDef?.creditAudioMinutes ?? 0} minutos de áudio já foram somados ao saldo extra (que não expira).`}{' '}
+                Recibo:{' '}
+                <strong className="font-mono-tabular">
+                  {order?.receiptCode || confirmedOffice.receiptCode}
+                </strong>
+                .
               </p>
             </div>
             <div className="flex flex-col sm:flex-row gap-2.5">
               <button
                 type="button"
-                onClick={() => downloadPurchaseReceiptPdf(paidOffice, order)}
+                onClick={() => downloadPurchaseReceiptPdf(confirmedOffice, order)}
                 className="flex-1 min-h-[44px] px-4 py-2 border border-slate-300 hover:bg-slate-50 text-slate-800 text-xs font-semibold rounded-xl inline-flex items-center justify-center gap-2"
               >
                 <Download className="w-4 h-4" />
@@ -203,9 +260,24 @@ export function UpgradeCheckoutModal({
             <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 flex items-start gap-2.5">
               <ShieldCheck className="w-4 h-4 text-[#162947] shrink-0 mt-0.5" />
               <span>
-                <strong>Sem perda de dados:</strong> seus atendimentos criados na demonstração
-                continuam salvos no mesmo escritório assim que o pagamento de R$ 400,00 (sem
-                mensalidade) for confirmado via Asaas.
+                {isLicense ? (
+                  <>
+                    <strong>Sem perda de dados:</strong> seus atendimentos criados na demonstração
+                    continuam salvos no mesmo escritório. Inclui texto ilimitado, 30 min/mês de
+                    áudio e 2 backups/mês.
+                  </>
+                ) : orderType === 'quarterly_plan' ? (
+                  <>
+                    <strong>Expansão opcional de 90 dias:</strong> soma +120 min/mês de áudio e +4
+                    backups/mês extras durante 3 meses, sem cobrança automática recorrente.
+                  </>
+                ) : (
+                  <>
+                    <strong>Saldo extra que não expira:</strong> soma +
+                    {addonDef?.creditAudioMinutes ?? 0} minutos de transcrição de áudio ao seu
+                    escritório assim que o Asaas confirmar o pagamento.
+                  </>
+                )}
               </span>
             </div>
 
@@ -238,7 +310,9 @@ export function UpgradeCheckoutModal({
                 >
                   <CreditCard className="w-4 h-4" />
                   <span>
-                    {loading ? 'Gerando pagamento no Asaas...' : 'Gerar pagamento único (R$ 400,00)'}
+                    {loading
+                      ? 'Gerando pagamento no Asaas...'
+                      : `Gerar pagamento único (${priceText})`}
                   </span>
                 </button>
               </form>
@@ -253,7 +327,7 @@ export function UpgradeCheckoutModal({
                     />
                     <div className="flex-1 min-w-0 w-full space-y-2">
                       <div className="text-xs font-semibold text-slate-800">
-                        Pix imediato (R$ 400,00)
+                        Pix imediato ({priceText})
                       </div>
                       <div className="p-2 rounded-lg bg-white border border-slate-200 text-[11px] font-mono-tabular text-slate-600 break-all max-h-16 overflow-y-auto">
                         {order.pixCopyPaste}
