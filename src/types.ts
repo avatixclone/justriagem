@@ -20,6 +20,25 @@ export type OfficeAccountStatus = 'demo' | 'ativo' | 'bloqueado';
 
 export type PaymentOrderStatus = 'nenhum' | 'pendente' | 'pago' | 'falhou';
 
+export type AsaasEnvironment = 'sandbox' | 'production';
+
+export type BillingLifecycleState =
+  | 'pendente'
+  | 'confirmado'
+  | 'atrasado'
+  | 'cancelado'
+  | 'estornado'
+  | 'chargeback'
+  | 'falhou';
+
+export type WebhookEventStatus =
+  | 'received'
+  | 'processed'
+  | 'idempotent'
+  | 'ignored'
+  | 'rejected'
+  | 'error';
+
 export type OrderType = 'license' | 'audio_pack_60' | 'audio_pack_180' | 'quarterly_plan';
 
 export interface Office {
@@ -276,6 +295,71 @@ export interface PurchaseOrder {
   orderType?: OrderType; // omitted in legacy license orders => treated as 'license'
   description?: string;
   creditAudioSeconds?: number;
+  externalReference?: string; // JUSTRIAGEM|ID_INTERNO
+  environment?: AsaasEnvironment;
+  integrationSource?: 'avatix_pay' | 'legacy';
+  asaasSubscriptionId?: string | null;
+  billingLifecycleState?: BillingLifecycleState;
+  lastEventAt?: string | null;
+  lastVerifiedAt?: string | null;
+  refundedAt?: string | null;
+  chargebackAt?: string | null;
+  lifecycleNote?: string | null;
+}
+
+export interface IntegrationEnvPublicView {
+  environment: AsaasEnvironment;
+  appCode: string;
+  apiKeyConfigured: boolean;
+  apiKeyMasked: string | null;
+  webhookTokenConfigured: boolean;
+  webhookTokenMasked: string | null;
+  updatedAt: string | null;
+  updatedBy: string | null;
+  lastConnectionTestAt: string | null;
+  lastConnectionTestOk: boolean | null;
+  lastConnectionTestMessage: string | null;
+  lastWebhookReceivedAt: string | null;
+}
+
+export interface WebhookEventPublicView {
+  id: string;
+  eventId: string;
+  eventType: string;
+  environment: AsaasEnvironment;
+  appCode: string | null;
+  paymentId: string | null;
+  subscriptionId: string | null;
+  externalReference: string | null;
+  processingStatus: WebhookEventStatus;
+  outcomeMessage: string;
+  receivedAt: string;
+  processedAt: string | null;
+  isTest: boolean;
+}
+
+export interface AvatixPayAdminConfigResponse {
+  activeEnvironment: AsaasEnvironment;
+  encryptionKeyConfigured: boolean;
+  encryptionKeySource: 'AVATIX_PAY_ENCRYPTION_KEY' | 'DATA_ENCRYPTION_KEY' | 'ephemeral';
+  webhookUrl: string;
+  legacyEnvConfigured: boolean;
+  environments: Record<AsaasEnvironment, IntegrationEnvPublicView>;
+  recentEvents: WebhookEventPublicView[];
+}
+
+export interface SubscriptionRecord {
+  id: string;
+  officeId: string;
+  orderId: string | null;
+  externalReference: string;
+  environment: AsaasEnvironment;
+  status: string;
+  valueCents: number;
+  cycle: string;
+  lastEventId: string | null;
+  lastEventAt: string | null;
+  updatedAt: string;
 }
 
 export interface AdminOfficeMetadata {

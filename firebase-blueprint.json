@@ -169,6 +169,47 @@
         "timestamp": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "adminEmail", "officeId", "action", "reason", "timestamp"]
+    },
+    "IntegrationSetting": {
+      "title": "IntegrationSetting",
+      "description": "Environment-isolated Avatix Pay / Asaas configuration with AES-256-GCM encrypted credentials (server-only).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "environment": { "type": "string", "enum": ["sandbox", "production"] },
+        "appCode": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "updatedBy": { "type": "string", "format": "email", "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "updatedAt"]
+    },
+    "WebhookEvent": {
+      "title": "WebhookEvent",
+      "description": "Persisted incoming Avatix Pay webhook event for idempotency and audit (secrets stripped).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "eventId": { "type": "string", "maxLength": 200 },
+        "eventType": { "type": "string", "maxLength": 80 },
+        "environment": { "type": "string", "enum": ["sandbox", "production"] },
+        "processingStatus": { "type": "string", "enum": ["received", "processed", "idempotent", "ignored", "rejected", "error"] },
+        "receivedAt": { "type": "string", "format": "date-time" },
+        "isTest": { "type": "boolean" }
+      },
+      "required": ["id", "eventType", "processingStatus", "receivedAt"]
+    },
+    "Subscription": {
+      "title": "Subscription",
+      "description": "Asaas subscription tracking record guarding against out-of-order webhook updates.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "officeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "externalReference": { "type": "string", "maxLength": 160 },
+        "status": { "type": "string", "maxLength": 60 },
+        "lastEventAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "officeId", "status"]
     }
   },
   "firestore": {
@@ -181,6 +222,9 @@
     "/sessions/{token}": { "schema": { "$ref": "#/entities/Session" }, "description": "Persistent server session records surviving container restarts (server-only via Admin SDK)." },
     "/payments/{orderId}": { "schema": { "$ref": "#/entities/PaymentOrder" }, "description": "Asaas R$ 400 purchase orders and webhook event ids (server-only via Admin SDK)." },
     "/consentRecords/{consentId}": { "schema": { "$ref": "#/entities/ConsentRecord" }, "description": "Versioned LGPD consent proofs per case (server-only via Admin SDK)." },
-    "/adminLogs/{adminLogId}": { "schema": { "$ref": "#/entities/AdminLog" }, "description": "SaaS administration audit log (server-only via Admin SDK)." }
+    "/adminLogs/{adminLogId}": { "schema": { "$ref": "#/entities/AdminLog" }, "description": "SaaS administration audit log (server-only via Admin SDK)." },
+    "/integrationSettings/{settingId}": { "schema": { "$ref": "#/entities/IntegrationSetting" }, "description": "Encrypted Avatix Pay / Asaas integration config per environment (server-only via Admin SDK)." },
+    "/webhookEvents/{eventDocId}": { "schema": { "$ref": "#/entities/WebhookEvent" }, "description": "Persisted Avatix Pay webhook events for idempotency and audit (server-only via Admin SDK)." },
+    "/subscriptions/{subscriptionId}": { "schema": { "$ref": "#/entities/Subscription" }, "description": "Asaas subscription state guarded against out-of-order events (server-only via Admin SDK)." }
   }
 }

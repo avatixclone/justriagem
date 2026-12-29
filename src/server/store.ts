@@ -3,10 +3,14 @@ import type {
   AccessLogEntry,
   AdminActionLog,
   AdminOfficeMetadata,
+  AsaasEnvironment,
+  AvatixPayAdminConfigResponse,
   BackupExportSummary,
+  BillingLifecycleState,
   ConfirmedDeadline,
   ConsentRecord,
   FeeProposal,
+  IntegrationEnvPublicView,
   LawyerProfile,
   LegalCase,
   Office,
@@ -14,6 +18,9 @@ import type {
   OfficeUsageSummary,
   OrderType,
   PurchaseOrder,
+  SubscriptionRecord,
+  WebhookEventPublicView,
+  WebhookEventStatus,
 } from '../types.ts';
 import {
   ADDON_PACKAGES,
@@ -25,7 +32,14 @@ import {
   MAINTENANCE_EXTRA_AUDIO_MINUTES,
   MAINTENANCE_EXTRA_BACKUPS,
 } from '../types.ts';
-import { decryptText, encryptText, type EncryptedBlob } from './crypto.ts';
+import {
+  decryptText,
+  encryptText,
+  maskSecret,
+  resolveIntegrationEncryptionKey,
+  sanitizeSecretError,
+  type EncryptedBlob,
+} from './crypto.ts';
 import { getFirebaseAdminFirestore } from './firebaseAdmin.ts';
 import { createFirestoreDbAdapter, type StoreDbAdapter } from './storeAdapter.ts';
 
@@ -44,6 +58,9 @@ export const COLLECTIONS = {
   adminLogs: 'adminLogs',
   backups: 'backups',
   passwordResets: 'passwordResets',
+  integrationSettings: 'integrationSettings',
+  webhookEvents: 'webhookEvents',
+  subscriptions: 'subscriptions',
 } as const;
 
 export interface StoredLegalCaseDoc
@@ -1999,3 +2016,970 @@ export async function revokeSession(token: string): Promise<void> {
   const tokenHash = sha256Hex(token);
   await getDb().deleteDoc(COLLECTIONS.sessions, tokenHash);
 }
+
+// ---------- Avatix Pay / Asaas Encrypted Integration Settings ----------
+
+const AVATIX_PAY_META_DOC_ID = 'avatix_pay_meta';
+const DEFAULT_APP_CODE = 'JUSTRIAGEM';
+
+interface StoredIntegrationMetaDoc {
+  activeEnvironment: AsaasEnvironment;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+interface StoredIntegrationEnvDoc {
+  environment: AsaasEnvironment;
+  appCode: string;
+  encryptedApiKey: EncryptedBlob | null;
+  apiKeyMasked: string | null;
+  encryptedWebhookToken: EncryptedBlob | null;
+  webhookTokenMasked: string | null;
+  updatedAt: string | null;
+  updatedBy: string | null;
+  lastConnectionTestAt: string | null;
+  lastConnectionTestOk: boolean | null;
+  lastConnectionTestMessage: string | null;
+  lastWebhookReceivedAt: string | null;
+}
+
+export interface AvatixPayRuntimeConfig {
+  environment: AsaasEnvironment;
+  appCode: string;
+  apiKey: string;
+  webhookToken: string;
+}
+
+export interface StoredWebhookEventDoc extends WebhookEventPublicView {
+  eventCreatedAt: string | null;
+  payloadSanitized: Record<string, unknown>;
+}
+
+function envDocId(env: AsaasEnvironment): string {
+  return env === 'production' ? 'avatix_pay_production' : 'avatix_pay_sandbox';
+}
+
+export function normalizeAppCode(raw: string | undefined | null): string {
+  const cleaned = (raw ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_-]/g, '');
+  return cleaned.slice(0, 32) || DEFAULT_APP_CODE;
+}
+
+export function buildExternalReference(appCode: string, orderId: string): string {
+  return `${normalizeAppCode(appCode)}|${orderId.trim()}`;
+}
+
+export function parseExternalReference(
+  ref: string | undefined | null
+): { appCode: string; internalId: string } | null {
+  if (!ref || typeof ref !== 'string') return null;
+  const idx = ref.indexOf('|');
+  if (idx <= 0 || idx === ref.length - 1) return null;
+  const appCode = ref.slice(0, idx).trim().toUpperCase();
+  const internalId = ref.slice(idx + 1).trim();
+  if (!appCode || !internalId) return null;
+  return { appCode, internalId };
+}
+
+function emptyEnvDoc(environment: AsaasEnvironment): StoredIntegrationEnvDoc {
+  return {
+    environment,
+    appCode: DEFAULT_APP_CODE,
+    encryptedApiKey: null,
+    apiKeyMasked: null,
+    encryptedWebhookToken: null,
+    webhookTokenMasked: null,
+    updatedAt: null,
+    updatedBy: null,
+    lastConnectionTestAt: null,
+    lastConnectionTestOk: null,
+    lastConnectionTestMessage: null,
+    lastWebhookReceivedAt: null,
+  };
+}
+
+function toPublicEnvView(doc: StoredIntegrationEnvDoc): IntegrationEnvPublicView {
+  return {
+    environment: doc.environment,
+    appCode: doc.appCode || DEFAULT_APP_CODE,
+    apiKeyConfigured: Boolean(doc.encryptedApiKey),
+    apiKeyMasked: doc.apiKeyMasked ?? null,
+    webhookTokenConfigured: Boolean(doc.encryptedWebhookToken),
+    webhookTokenMasked: doc.webhookTokenMasked ?? null,
+    updatedAt: doc.updatedAt ?? null,
+    updatedBy: doc.updatedBy ?? null,
+    lastConnectionTestAt: doc.lastConnectionTestAt ?? null,
+    lastConnectionTestOk: doc.lastConnectionTestOk ?? null,
+    lastConnectionTestMessage: doc.lastConnectionTestMessage ?? null,
+    lastWebhookReceivedAt: doc.lastWebhookReceivedAt ?? null,
+  };
+}
+
+export async function getAvatixPayActiveEnvironment(): Promise<AsaasEnvironment> {
+  const meta = await getDb().getDoc<StoredIntegrationMetaDoc>(
+    COLLECTIONS.integrationSettings,
+    AVATIX_PAY_META_DOC_ID
+  );
+  return meta?.activeEnvironment === 'production' ? 'production' : 'sandbox';
+}
+
+export async function saveAvatixPayEnvConfig(params: {
+  environment: AsaasEnvironment;
+  appCode?: string;
+  apiKey?: string;
+  webhookToken?: string;
+  setActive?: boolean;
+  adminEmail: string;
+}): Promise<{ activeEnvironment: AsaasEnvironment; savedEnv: IntegrationEnvPublicView }> {
+  const keyInfo = resolveIntegrationEncryptionKey();
+  if (!keyInfo.isExternal && process.env.NODE_ENV === 'production') {
+    throw new Error(
+      'Chave de criptografia externa ausente. Configure AVATIX_PAY_ENCRYPTION_KEY (ou DATA_ENCRYPTION_KEY) nas variáveis de ambiente do servidor antes de salvar credenciais em produção.'
+    );
+  }
+
+  const db = getDb();
+  const docId = envDocId(params.environment);
+  const existing =
+    (await db.getDoc<StoredIntegrationEnvDoc>(COLLECTIONS.integrationSettings, docId)) ??
+    emptyEnvDoc(params.environment);
+  const now = new Date().toISOString();
+
+  const trimmedApiKey = typeof params.apiKey === 'string' ? params.apiKey.trim() : '';
+  const trimmedToken = typeof params.webhookToken === 'string' ? params.webhookToken.trim() : '';
+
+  const nextDoc: StoredIntegrationEnvDoc = {
+    ...existing,
+    environment: params.environment,
+    appCode: params.appCode ? normalizeAppCode(params.appCode) : existing.appCode || DEFAULT_APP_CODE,
+    encryptedApiKey: trimmedApiKey ? encryptText(trimmedApiKey, keyInfo.key) : existing.encryptedApiKey,
+    apiKeyMasked: trimmedApiKey ? maskSecret(trimmedApiKey) : existing.apiKeyMasked,
+    encryptedWebhookToken: trimmedToken
+      ? encryptText(trimmedToken, keyInfo.key)
+      : existing.encryptedWebhookToken,
+    webhookTokenMasked: trimmedToken ? maskSecret(trimmedToken) : existing.webhookTokenMasked,
+    updatedAt: now,
+    updatedBy: params.adminEmail,
+  };
+
+  let activeEnvironment = await getAvatixPayActiveEnvironment();
+  const ops: Array<{
+    type: 'set';
+    collection: string;
+    id: string;
+    data: Record<string, unknown>;
+  }> = [
+    {
+      type: 'set',
+      collection: COLLECTIONS.integrationSettings,
+      id: docId,
+      data: nextDoc as unknown as Record<string, unknown>,
+    },
+  ];
+
+  if (params.setActive) {
+    activeEnvironment = params.environment;
+    const meta: StoredIntegrationMetaDoc = {
+      activeEnvironment,
+      updatedAt: now,
+      updatedBy: params.adminEmail,
+    };
+    ops.push({
+      type: 'set',
+      collection: COLLECTIONS.integrationSettings,
+      id: AVATIX_PAY_META_DOC_ID,
+      data: meta as unknown as Record<string, unknown>,
+    });
+  }
+
+  const changedFields: string[] = [];
+  if (params.appCode) changedFields.push(`código=${nextDoc.appCode}`);
+  if (trimmedApiKey) changedFields.push('chave API atualizada');
+  if (trimmedToken) changedFields.push('token exclusivo atualizado');
+  if (params.setActive) changedFields.push(`ambiente ativo=${params.environment}`);
+
+  const logEntry: AdminActionLog = {
+    id: `admlog-${crypto.randomUUID().slice(0, 8)}`,
+    adminEmail: params.adminEmail,
+    officeId: 'system-integrations',
+    officeName: `Avatix Pay (${params.environment === 'production' ? 'Produção' : 'Sandbox'})`,
+    action: 'Atualizou configuração Asaas / Avatix Pay',
+    reason: changedFields.length > 0 ? changedFields.join(', ') : 'Configuração revisada (sem expor segredos)',
+    timestamp: now,
+  };
+  ops.push({
+    type: 'set',
+    collection: COLLECTIONS.adminLogs,
+    id: logEntry.id,
+    data: logEntry as unknown as Record<string, unknown>,
+  });
+
+  await db.runBatch(ops);
+  return { activeEnvironment, savedEnv: toPublicEnvView(nextDoc) };
+}
+
+export async function getAvatixPayRuntimeConfig(
+  environment?: AsaasEnvironment
+): Promise<AvatixPayRuntimeConfig | null> {
+  const targetEnv = environment ?? (await getAvatixPayActiveEnvironment());
+  const doc = await getDb().getDoc<StoredIntegrationEnvDoc>(
+    COLLECTIONS.integrationSettings,
+    envDocId(targetEnv)
+  );
+  if (!doc || !doc.encryptedApiKey) return null;
+
+  const keyInfo = resolveIntegrationEncryptionKey();
+  try {
+    const apiKey = decryptText(doc.encryptedApiKey, keyInfo.key);
+    const webhookToken = doc.encryptedWebhookToken
+      ? decryptText(doc.encryptedWebhookToken, keyInfo.key)
+      : '';
+    return {
+      environment: targetEnv,
+      appCode: doc.appCode || DEFAULT_APP_CODE,
+      apiKey,
+      webhookToken,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function timingSafeEqualsString(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export async function findAvatixPayConfigByWebhookToken(
+  receivedToken: string | undefined
+): Promise<AvatixPayRuntimeConfig | null> {
+  const candidate = (receivedToken ?? '').trim();
+  if (!candidate) return null;
+
+  const activeEnv = await getAvatixPayActiveEnvironment();
+  const order: AsaasEnvironment[] =
+    activeEnv === 'production' ? ['production', 'sandbox'] : ['sandbox', 'production'];
+
+  const keyInfo = resolveIntegrationEncryptionKey();
+  for (const env of order) {
+    const doc = await getDb().getDoc<StoredIntegrationEnvDoc>(
+      COLLECTIONS.integrationSettings,
+      envDocId(env)
+    );
+    if (!doc || !doc.encryptedWebhookToken) continue;
+    try {
+      const expectedToken = decryptText(doc.encryptedWebhookToken, keyInfo.key).trim();
+      if (timingSafeEqualsString(candidate, expectedToken)) {
+        const apiKey = doc.encryptedApiKey ? decryptText(doc.encryptedApiKey, keyInfo.key).trim() : '';
+        return {
+          environment: env,
+          appCode: doc.appCode || DEFAULT_APP_CODE,
+          apiKey,
+          webhookToken: expectedToken,
+        };
+      }
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+export async function recordAvatixPayConnectionTestResult(params: {
+  environment: AsaasEnvironment;
+  ok: boolean;
+  message: string;
+}): Promise<void> {
+  const db = getDb();
+  const docId = envDocId(params.environment);
+  const existing =
+    (await db.getDoc<StoredIntegrationEnvDoc>(COLLECTIONS.integrationSettings, docId)) ??
+    emptyEnvDoc(params.environment);
+  const nextDoc: StoredIntegrationEnvDoc = {
+    ...existing,
+    lastConnectionTestAt: new Date().toISOString(),
+    lastConnectionTestOk: params.ok,
+    lastConnectionTestMessage: params.message.slice(0, 280),
+  };
+  await db.setDoc(
+    COLLECTIONS.integrationSettings,
+    docId,
+    nextDoc as unknown as Record<string, unknown>
+  );
+}
+
+export async function recordAvatixPayWebhookTimestamp(environment: AsaasEnvironment): Promise<void> {
+  const db = getDb();
+  const docId = envDocId(environment);
+  const existing =
+    (await db.getDoc<StoredIntegrationEnvDoc>(COLLECTIONS.integrationSettings, docId)) ??
+    emptyEnvDoc(environment);
+  await db.setDoc(
+    COLLECTIONS.integrationSettings,
+    docId,
+    {
+      ...existing,
+      lastWebhookReceivedAt: new Date().toISOString(),
+    } as unknown as Record<string, unknown>
+  );
+}
+
+export async function getAvatixPayAdminPublicView(params: {
+  webhookUrl: string;
+  legacyEnvConfigured: boolean;
+}): Promise<AvatixPayAdminConfigResponse> {
+  const db = getDb();
+  const [activeEnvironment, sandboxDoc, prodDoc, recentEvents] = await Promise.all([
+    getAvatixPayActiveEnvironment(),
+    db.getDoc<StoredIntegrationEnvDoc>(COLLECTIONS.integrationSettings, envDocId('sandbox')),
+    db.getDoc<StoredIntegrationEnvDoc>(COLLECTIONS.integrationSettings, envDocId('production')),
+    listRecentWebhookEvents(30),
+  ]);
+
+  const keyInfo = resolveIntegrationEncryptionKey();
+  return {
+    activeEnvironment,
+    encryptionKeyConfigured: keyInfo.isExternal,
+    encryptionKeySource: keyInfo.source,
+    webhookUrl: params.webhookUrl,
+    legacyEnvConfigured: params.legacyEnvConfigured,
+    environments: {
+      sandbox: toPublicEnvView(sandboxDoc ?? emptyEnvDoc('sandbox')),
+      production: toPublicEnvView(prodDoc ?? emptyEnvDoc('production')),
+    },
+    recentEvents,
+  };
+}
+
+// ---------- Webhook Event Log (persisted BEFORE returning HTTP 200) ----------
+
+const SENSITIVE_KEY_PATTERN = /token|secret|apikey|api_key|authorization|access_token|password/i;
+
+export function buildSanitizedWebhookPayload(input: unknown): Record<string, unknown> {
+  const clean = (value: unknown, depth: number): unknown => {
+    if (depth > 5) return '[TRUNCADO]';
+    if (value === null || value === undefined) return value;
+    if (Array.isArray(value)) return value.slice(0, 20).map((item) => clean(item, depth + 1));
+    if (typeof value === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (SENSITIVE_KEY_PATTERN.test(k)) {
+          out[k] = '[OCULTO]';
+        } else {
+          out[k] = clean(v, depth + 1);
+        }
+      }
+      return out;
+    }
+    if (typeof value === 'string' && value.length > 500) {
+      return `${value.slice(0, 500)}…`;
+    }
+    return value;
+  };
+  const result = clean(input, 0);
+  return result && typeof result === 'object' && !Array.isArray(result)
+    ? (result as Record<string, unknown>)
+    : { raw: String(result ?? '') };
+}
+
+export function webhookEventDocId(eventId: string): string {
+  return `evt-${sha256Hex(eventId).slice(0, 28)}`;
+}
+
+export async function getWebhookEventByEventId(
+  eventId: string
+): Promise<StoredWebhookEventDoc | null> {
+  if (!eventId) return null;
+  return getDb().getDoc<StoredWebhookEventDoc>(
+    COLLECTIONS.webhookEvents,
+    webhookEventDocId(eventId)
+  );
+}
+
+export async function saveWebhookEvent(event: Omit<StoredWebhookEventDoc, 'id'>): Promise<StoredWebhookEventDoc> {
+  const id = webhookEventDocId(event.eventId);
+  const full: StoredWebhookEventDoc = { ...event, id };
+  await getDb().setDoc(
+    COLLECTIONS.webhookEvents,
+    id,
+    full as unknown as Record<string, unknown>
+  );
+  return full;
+}
+
+export async function listRecentWebhookEvents(limit = 30): Promise<WebhookEventPublicView[]> {
+  const rows = await getDb().queryDocs<StoredWebhookEventDoc>(COLLECTIONS.webhookEvents, {
+    orderBy: [{ field: 'receivedAt', direction: 'desc' }],
+    limit,
+  });
+  return rows.map((r) => ({
+    id: r.id,
+    eventId: r.eventId,
+    eventType: r.eventType,
+    environment: r.environment,
+    appCode: r.appCode,
+    paymentId: r.paymentId,
+    subscriptionId: r.subscriptionId,
+    externalReference: r.externalReference,
+    processingStatus: r.processingStatus,
+    outcomeMessage: r.outcomeMessage,
+    receivedAt: r.receivedAt,
+    processedAt: r.processedAt,
+    isTest: r.isTest,
+  }));
+}
+
+// ---------- Avatix Pay Order Lookup, Lifecycle & Ordered Subscriptions ----------
+
+export async function findOrderByExternalReferenceOrPaymentId(params: {
+  externalReference?: string | null;
+  asaasPaymentId?: string | null;
+}): Promise<PurchaseOrder | null> {
+  const db = getDb();
+  if (params.externalReference) {
+    const byRef = await db.queryDocs<PurchaseOrder>(COLLECTIONS.payments, {
+      filters: [{ field: 'externalReference', op: '==', value: params.externalReference }],
+      limit: 1,
+    });
+    if (byRef[0]) return byRef[0];
+
+    const parsed = parseExternalReference(params.externalReference);
+    if (parsed?.internalId) {
+      const byId = await db.getDoc<PurchaseOrder>(COLLECTIONS.payments, parsed.internalId);
+      if (byId) return byId;
+    }
+  }
+  if (params.asaasPaymentId) {
+    return findOrderByAsaasPaymentId(params.asaasPaymentId);
+  }
+  return null;
+}
+
+function isIncomingEventOlder(incomingIso: string | null | undefined, existingIso: string | null | undefined): boolean {
+  if (!incomingIso || !existingIso) return false;
+  const incomingMs = Date.parse(incomingIso);
+  const existingMs = Date.parse(existingIso);
+  if (!Number.isFinite(incomingMs) || !Number.isFinite(existingMs)) return false;
+  return incomingMs < existingMs;
+}
+
+export async function applyVerifiedPaymentEventIdempotent(params: {
+  order: PurchaseOrder;
+  asaasPaymentId: string;
+  eventId: string;
+  eventType: string;
+  eventCreatedAt: string | null;
+  asaasStatus: string;
+  environment: AsaasEnvironment;
+}): Promise<{
+  status: WebhookEventStatus;
+  message: string;
+  order: PurchaseOrder;
+  office: Office | null;
+}> {
+  const db = getDb();
+  const { order, eventId, eventType } = params;
+  const nowDate = new Date();
+  const now = nowDate.toISOString();
+  const effectiveOrderType: OrderType = order.orderType ?? 'license';
+  const eventTs = params.eventCreatedAt || now;
+
+  if (order.processedEventIds.includes(eventId)) {
+    return {
+      status: 'idempotent',
+      message: `Evento ${eventId} já processado anteriormente para a cobrança ${params.asaasPaymentId}.`,
+      order,
+      office: await getOfficeById(order.officeId),
+    };
+  }
+
+  const paidEvents = new Set(['PAYMENT_CONFIRMED', 'PAYMENT_RECEIVED', 'PAYMENT_RECEIVED_IN_CASH']);
+  const overdueEvents = new Set(['PAYMENT_OVERDUE']);
+  const canceledEvents = new Set(['PAYMENT_DELETED']);
+  const refundedEvents = new Set([
+    'PAYMENT_REFUNDED',
+    'PAYMENT_PARTIALLY_REFUNDED',
+    'PAYMENT_RECEIVED_IN_CASH_UNDONE',
+  ]);
+  const chargebackEvents = new Set([
+    'PAYMENT_CHARGEBACK_REQUESTED',
+    'PAYMENT_CHARGEBACK_DISPUTE',
+    'PAYMENT_AWAITING_CHARGEBACK_REVERSAL',
+  ]);
+  const chargebackReversalEvents = new Set(['PAYMENT_CHARGEBACK_REVERSAL']);
+
+  const office = await getOfficeById(order.officeId);
+
+  // 1. Confirmation / Received (idempotent by charge across PAYMENT_CONFIRMED + PAYMENT_RECEIVED)
+  if (paidEvents.has(eventType)) {
+    if (order.billingLifecycleState === 'estornado' || order.billingLifecycleState === 'chargeback') {
+      return {
+        status: 'ignored',
+        message: `Evento ${eventType} ignorado pois a cobrança ${params.asaasPaymentId} encontra-se em estado ${order.billingLifecycleState}.`,
+        order,
+        office,
+      };
+    }
+
+    if (order.status === 'pago') {
+      const updatedOrder: PurchaseOrder = {
+        ...order,
+        processedEventIds: [...order.processedEventIds, eventId],
+        lastEventAt: isIncomingEventOlder(eventTs, order.lastEventAt) ? order.lastEventAt : eventTs,
+        lastVerifiedAt: now,
+        billingLifecycleState: 'confirmado',
+      };
+      await savePurchaseOrder(updatedOrder);
+      return {
+        status: 'idempotent',
+        message: `Cobrança ${params.asaasPaymentId} já estava liberada (idempotente para ${eventType}). Nenhum crédito ou ativação duplicada.`,
+        order: updatedOrder,
+        office,
+      };
+    }
+
+    const receiptCode = order.receiptCode || `REC-${order.id.slice(-6).toUpperCase()}`;
+    const updatedOrder: PurchaseOrder = {
+      ...order,
+      orderType: effectiveOrderType,
+      status: 'pago',
+      paidAt: now,
+      receiptCode,
+      confirmationEmailSentAt: order.confirmationEmailSentAt || now,
+      processedEventIds: [...order.processedEventIds, eventId],
+      environment: order.environment ?? params.environment,
+      billingLifecycleState: 'confirmado',
+      lastEventAt: eventTs,
+      lastVerifiedAt: now,
+      lifecycleNote: `Confirmado no Asaas (${params.asaasStatus}) via ${eventType}.`,
+    };
+
+    let updatedOffice: Office | null = null;
+    let logAction = '';
+
+    const ops: Array<{
+      type: 'set';
+      collection: string;
+      id: string;
+      data: Record<string, unknown>;
+      merge?: boolean;
+    }> = [
+      {
+        type: 'set',
+        collection: COLLECTIONS.payments,
+        id: updatedOrder.id,
+        data: updatedOrder as unknown as Record<string, unknown>,
+      },
+    ];
+
+    if (office) {
+      const { office: norm } = normalizeOfficeQuota(office, nowDate);
+      if (effectiveOrderType === 'license') {
+        updatedOffice = {
+          ...norm,
+          status: 'ativo',
+          planLabel: 'Licença definitiva (R$ 400)',
+          statusReason: 'Pagamento único confirmado via Asaas / Avatix Pay',
+          demoCaseLimit: -1,
+          paymentStatus: 'pago',
+          paidAt: now,
+          receiptCode,
+        };
+        logAction = `Licença definitiva liberada automaticamente (Recibo ${receiptCode}) — validado no Asaas`;
+        const officeSessions = await db.queryDocs<StoredSessionDoc>(COLLECTIONS.sessions, {
+          filters: [{ field: 'officeId', op: '==', value: updatedOffice.id }],
+        });
+        for (const sess of officeSessions) {
+          ops.push({
+            type: 'set',
+            collection: COLLECTIONS.sessions,
+            id: sess.tokenHash,
+            data: { isDemoMode: false },
+            merge: true,
+          });
+        }
+      } else if (effectiveOrderType === 'audio_pack_60' || effectiveOrderType === 'audio_pack_180') {
+        const pkg = ADDON_PACKAGES[effectiveOrderType];
+        const creditSeconds = order.creditAudioSeconds ?? (pkg.creditAudioMinutes ?? 0) * 60;
+        const creditMinutes = Math.round(creditSeconds / 60);
+        updatedOffice = {
+          ...norm,
+          extraAudioSecondsBalance: (norm.extraAudioSecondsBalance ?? 0) + creditSeconds,
+        };
+        logAction = `Pacote extra +${creditMinutes} min de áudio creditado (Recibo ${receiptCode}) — validado no Asaas`;
+      } else if (effectiveOrderType === 'quarterly_plan') {
+        const currentExpiryMs =
+          norm.maintenanceExpiresAt && Date.parse(norm.maintenanceExpiresAt) > nowDate.getTime()
+            ? Date.parse(norm.maintenanceExpiresAt)
+            : nowDate.getTime();
+        const newExpiryIso = new Date(
+          currentExpiryMs + MAINTENANCE_DURATION_DAYS * 86_400_000
+        ).toISOString();
+        updatedOffice = {
+          ...norm,
+          maintenanceExpiresAt: newExpiryIso,
+        };
+        logAction = `Manutenção & Expansão Trimestral ativada até ${new Date(newExpiryIso).toLocaleDateString('pt-BR')} (Recibo ${receiptCode})`;
+      }
+
+      if (updatedOffice) {
+        ops.push({
+          type: 'set',
+          collection: COLLECTIONS.offices,
+          id: updatedOffice.id,
+          data: updatedOffice as unknown as Record<string, unknown>,
+        });
+      }
+    }
+
+    await db.runBatch(ops);
+    if (updatedOffice && logAction) {
+      await appendAccessLog({
+        officeId: updatedOffice.id,
+        userId: 'sistema-avatix-pay',
+        userName: 'Avatix Pay / Asaas',
+        action: logAction,
+        targetType: 'billing',
+        targetId: updatedOrder.id,
+        targetLabel: updatedOffice.name,
+      });
+    }
+
+    return {
+      status: 'processed',
+      message: `Pagamento confirmado e processado (${eventType}) — recibo ${receiptCode}.`,
+      order: updatedOrder,
+      office: updatedOffice,
+    };
+  }
+
+  // 2. Overdue (atraso)
+  if (overdueEvents.has(eventType)) {
+    if (order.status === 'pago') {
+      return {
+        status: 'ignored',
+        message: `Evento de atraso (${eventType}) ignorado pois a cobrança já está paga.`,
+        order,
+        office,
+      };
+    }
+    const updatedOrder: PurchaseOrder = {
+      ...order,
+      status: 'pendente',
+      billingLifecycleState: 'atrasado',
+      processedEventIds: [...order.processedEventIds, eventId],
+      lastEventAt: eventTs,
+      lastVerifiedAt: now,
+      lifecycleNote: `Cobrança em atraso no Asaas (${params.asaasStatus}).`,
+    };
+    await savePurchaseOrder(updatedOrder);
+    return {
+      status: 'processed',
+      message: `Cobrança ${params.asaasPaymentId} marcada como atrasada.`,
+      order: updatedOrder,
+      office,
+    };
+  }
+
+  // 3. Cancellation (PAYMENT_DELETED)
+  if (canceledEvents.has(eventType)) {
+    if (order.status === 'pago') {
+      return {
+        status: 'ignored',
+        message: `Cancelamento (${eventType}) ignorado pois a cobrança já está confirmada.`,
+        order,
+        office,
+      };
+    }
+    const updatedOrder: PurchaseOrder = {
+      ...order,
+      status: 'falhou',
+      billingLifecycleState: 'cancelado',
+      processedEventIds: [...order.processedEventIds, eventId],
+      lastEventAt: eventTs,
+      lastVerifiedAt: now,
+      lifecycleNote: `Cobrança cancelada no Asaas (${params.asaasStatus}).`,
+    };
+    await savePurchaseOrder(updatedOrder);
+    return {
+      status: 'processed',
+      message: `Cobrança ${params.asaasPaymentId} marcada como cancelada.`,
+      order: updatedOrder,
+      office,
+    };
+  }
+
+  // 4. Refund (estorno) or 5. Chargeback
+  if (refundedEvents.has(eventType) || chargebackEvents.has(eventType)) {
+    const isChargeback = chargebackEvents.has(eventType);
+    const nextLifecycle: BillingLifecycleState = isChargeback ? 'chargeback' : 'estornado';
+    const wasPaid = order.status === 'pago' && order.billingLifecycleState !== nextLifecycle;
+
+    const updatedOrder: PurchaseOrder = {
+      ...order,
+      status: 'falhou',
+      billingLifecycleState: nextLifecycle,
+      refundedAt: !isChargeback ? order.refundedAt || now : order.refundedAt ?? null,
+      chargebackAt: isChargeback ? order.chargebackAt || now : order.chargebackAt ?? null,
+      processedEventIds: [...order.processedEventIds, eventId],
+      lastEventAt: eventTs,
+      lastVerifiedAt: now,
+      lifecycleNote: isChargeback
+        ? `Chargeback sinalizado no Asaas (${eventType} / ${params.asaasStatus}).`
+        : `Estorno confirmado no Asaas (${eventType} / ${params.asaasStatus}).`,
+    };
+
+    const ops: Array<
+      | { type: 'set'; collection: string; id: string; data: Record<string, unknown>; merge?: boolean }
+      | { type: 'delete'; collection: string; id: string }
+    > = [
+      {
+        type: 'set',
+        collection: COLLECTIONS.payments,
+        id: updatedOrder.id,
+        data: updatedOrder as unknown as Record<string, unknown>,
+      },
+    ];
+
+    let updatedOffice: Office | null = office;
+    if (office && wasPaid) {
+      const { office: norm } = normalizeOfficeQuota(office, nowDate);
+      if (effectiveOrderType === 'license') {
+        updatedOffice = {
+          ...norm,
+          status: 'bloqueado',
+          paymentStatus: 'falhou',
+          statusReason: isChargeback
+            ? `Acesso suspenso por chargeback no Asaas (${updatedOrder.receiptCode || updatedOrder.id}).`
+            : `Acesso suspenso por estorno confirmado no Asaas (${updatedOrder.receiptCode || updatedOrder.id}).`,
+        };
+        const officeSessions = await db.queryDocs<StoredSessionDoc>(COLLECTIONS.sessions, {
+          filters: [{ field: 'officeId', op: '==', value: updatedOffice.id }],
+        });
+        for (const sess of officeSessions) {
+          ops.push({ type: 'delete', collection: COLLECTIONS.sessions, id: sess.tokenHash });
+        }
+      } else if (
+        !isChargeback &&
+        (effectiveOrderType === 'audio_pack_60' || effectiveOrderType === 'audio_pack_180')
+      ) {
+        const pkg = ADDON_PACKAGES[effectiveOrderType];
+        const debitSeconds = order.creditAudioSeconds ?? (pkg.creditAudioMinutes ?? 0) * 60;
+        updatedOffice = {
+          ...norm,
+          extraAudioSecondsBalance: Math.max(0, (norm.extraAudioSecondsBalance ?? 0) - debitSeconds),
+        };
+      } else if (!isChargeback && effectiveOrderType === 'quarterly_plan') {
+        updatedOffice = {
+          ...norm,
+          maintenanceExpiresAt: now,
+        };
+      }
+
+      if (updatedOffice) {
+        ops.push({
+          type: 'set',
+          collection: COLLECTIONS.offices,
+          id: updatedOffice.id,
+          data: updatedOffice as unknown as Record<string, unknown>,
+        });
+      }
+    }
+
+    const adminLog: AdminActionLog = {
+      id: `admlog-${crypto.randomUUID().slice(0, 8)}`,
+      adminEmail: 'sistema-avatix-pay',
+      officeId: order.officeId,
+      officeName: order.officeName,
+      action: isChargeback ? 'Chargeback detectado via Asaas / Avatix Pay' : 'Estorno detectado via Asaas / Avatix Pay',
+      reason: `Pedido ${order.id} (${order.externalReference || params.asaasPaymentId}) — ${eventType} / ${params.asaasStatus}`,
+      timestamp: now,
+    };
+    ops.push({
+      type: 'set',
+      collection: COLLECTIONS.adminLogs,
+      id: adminLog.id,
+      data: adminLog as unknown as Record<string, unknown>,
+    });
+
+    await db.runBatch(ops);
+    if (updatedOffice) {
+      await appendAccessLog({
+        officeId: updatedOffice.id,
+        userId: 'sistema-avatix-pay',
+        userName: 'Avatix Pay / Asaas',
+        action: isChargeback
+          ? `Chargeback registrado para pedido ${order.id} (${eventType})`
+          : `Estorno registrado para pedido ${order.id} (${eventType})`,
+        targetType: 'billing',
+        targetId: order.id,
+        targetLabel: updatedOffice.name,
+      });
+    }
+
+    return {
+      status: 'processed',
+      message: isChargeback
+        ? `Chargeback aplicado com segurança ao pedido ${order.id}.`
+        : `Estorno aplicado com segurança ao pedido ${order.id}.`,
+      order: updatedOrder,
+      office: updatedOffice,
+    };
+  }
+
+  // 6. Chargeback reversal (restores access if verified paid in Asaas)
+  if (chargebackReversalEvents.has(eventType)) {
+    const isVerifiedPaid = ['CONFIRMED', 'RECEIVED', 'RECEIVED_IN_CASH'].includes(
+      params.asaasStatus.toUpperCase()
+    );
+    if (!isVerifiedPaid) {
+      return {
+        status: 'ignored',
+        message: `Reversão de chargeback recebida, mas status atual no Asaas é ${params.asaasStatus}.`,
+        order,
+        office,
+      };
+    }
+
+    const updatedOrder: PurchaseOrder = {
+      ...order,
+      status: 'pago',
+      billingLifecycleState: 'confirmado',
+      processedEventIds: [...order.processedEventIds, eventId],
+      lastEventAt: eventTs,
+      lastVerifiedAt: now,
+      lifecycleNote: `Chargeback revertido e confirmado no Asaas (${params.asaasStatus}).`,
+    };
+    const ops: Array<{
+      type: 'set';
+      collection: string;
+      id: string;
+      data: Record<string, unknown>;
+    }> = [
+      {
+        type: 'set',
+        collection: COLLECTIONS.payments,
+        id: updatedOrder.id,
+        data: updatedOrder as unknown as Record<string, unknown>,
+      },
+    ];
+
+    let updatedOffice: Office | null = office;
+    if (office && effectiveOrderType === 'license') {
+      updatedOffice = {
+        ...office,
+        status: 'ativo',
+        paymentStatus: 'pago',
+        statusReason: 'Chargeback revertido e confirmado via Asaas / Avatix Pay',
+        demoCaseLimit: -1,
+      };
+      ops.push({
+        type: 'set',
+        collection: COLLECTIONS.offices,
+        id: updatedOffice.id,
+        data: updatedOffice as unknown as Record<string, unknown>,
+      });
+    }
+    await db.runBatch(ops);
+    return {
+      status: 'processed',
+      message: `Chargeback revertido e pedido ${order.id} restaurado.`,
+      order: updatedOrder,
+      office: updatedOffice,
+    };
+  }
+
+  // Any other informational payment event
+  const updatedOrder: PurchaseOrder = {
+    ...order,
+    processedEventIds: [...order.processedEventIds, eventId],
+    lastVerifiedAt: now,
+  };
+  await savePurchaseOrder(updatedOrder);
+  return {
+    status: 'ignored',
+    message: `Evento ${eventType} registrado sem alteração de acesso.`,
+    order: updatedOrder,
+    office,
+  };
+}
+
+export async function applySubscriptionEventOrdered(params: {
+  subscriptionId: string;
+  officeId: string;
+  orderId?: string | null;
+  externalReference: string;
+  environment: AsaasEnvironment;
+  eventId: string;
+  eventType: string;
+  eventCreatedAt: string | null;
+  status: string;
+  valueCents: number;
+  cycle: string;
+}): Promise<{
+  status: WebhookEventStatus;
+  message: string;
+  subscription: SubscriptionRecord;
+}> {
+  const db = getDb();
+  const now = new Date().toISOString();
+  const eventTs = params.eventCreatedAt || now;
+  const existing = await db.getDoc<SubscriptionRecord>(
+    COLLECTIONS.subscriptions,
+    params.subscriptionId
+  );
+
+  if (existing) {
+    if (existing.lastEventId === params.eventId) {
+      return {
+        status: 'idempotent',
+        message: `Evento de assinatura ${params.eventId} já processado.`,
+        subscription: existing,
+      };
+    }
+    if (isIncomingEventOlder(eventTs, existing.lastEventAt)) {
+      return {
+        status: 'ignored',
+        message: `Evento de assinatura fora de ordem (${eventTs} < ${existing.lastEventAt}) ignorado para preservar estado mais recente (${existing.status}).`,
+        subscription: existing,
+      };
+    }
+  }
+
+  const nextSub: SubscriptionRecord = {
+    id: params.subscriptionId,
+    officeId: params.officeId || existing?.officeId || '',
+    orderId: params.orderId ?? existing?.orderId ?? null,
+    externalReference: params.externalReference || existing?.externalReference || '',
+    environment: params.environment,
+    status: params.status,
+    valueCents: params.valueCents || existing?.valueCents || 0,
+    cycle: params.cycle || existing?.cycle || 'QUARTERLY',
+    lastEventId: params.eventId,
+    lastEventAt: eventTs,
+    updatedAt: now,
+  };
+
+  await db.setDoc(
+    COLLECTIONS.subscriptions,
+    nextSub.id,
+    nextSub as unknown as Record<string, unknown>
+  );
+
+  return {
+    status: 'processed',
+    message: `Assinatura ${nextSub.id} atualizada para ${nextSub.status} (${params.eventType}).`,
+    subscription: nextSub,
+  };
+}
+
+export function sanitizeIntegrationError(error: unknown, secrets: Array<string | null | undefined>): string {
+  const raw = error instanceof Error ? error.message : String(error || 'Erro desconhecido.');
+  return sanitizeSecretError(raw, secrets);
+}
+

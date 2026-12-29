@@ -10,9 +10,13 @@ import {
   addTeamMemberToOffice,
   adminSetOfficeStatus,
   appendAccessLog,
+  applySubscriptionEventOrdered,
+  applyVerifiedPaymentEventIdempotent,
   authenticateByEmailAndPasswordDirect,
   authenticateWithGoogle,
+  buildExternalReference,
   buildOfficeUsageSummary,
+  buildSanitizedWebhookPayload,
   confirmPasswordReset,
   consumeOfficeAudioSeconds,
   countCasesByOffice,
@@ -20,8 +24,12 @@ import {
   deleteCaseForOffice,
   exportEncryptedBackupSnapshot,
   exportOfficeBackupAndConsumeQuota,
+  findAvatixPayConfigByWebhookToken,
+  findOrderByExternalReferenceOrPaymentId,
   getAccessLogsByOffice,
   getAdminOverview,
+  getAvatixPayAdminPublicView,
+  getAvatixPayRuntimeConfig,
   getCaseByIdForOffice,
   getCasesByOffice,
   getConsentRecordsByOffice,
@@ -36,16 +44,23 @@ import {
   getProposalForOffice,
   getProposalsByOffice,
   getSessionByToken,
+  getWebhookEventByEventId,
   listBackupSnapshots,
   markOrderFailedFromWebhook,
+  parseExternalReference,
+  recordAvatixPayConnectionTestResult,
+  recordAvatixPayWebhookTimestamp,
   registerOfficeDirect,
   requestPasswordReset,
   resetDemoDataToDefault,
   revokeSession,
+  sanitizeIntegrationError,
+  saveAvatixPayEnvConfig,
   saveCaseEncrypted,
   saveDeadline,
   saveProposal,
   savePurchaseOrder,
+  saveWebhookEvent,
   updateOffice,
   updateTeamMemberInOffice,
   type SessionRecord,
@@ -56,8 +71,13 @@ import {
   verifyFirebaseIdToken,
 } from './src/server/firebaseAdmin.ts';
 import {
+  createAsaasPaymentWithConfig,
   createAsaasSinglePaymentCheckout,
+  createAsaasSubscriptionWithConfig,
+  fetchAsaasPaymentById,
+  fetchAsaasSubscriptionById,
   isAsaasConfigured,
+  testAsaasConnection,
   verifyAsaasWebhookToken,
 } from './src/server/asaas.ts';
 import { structureClientNarrative, transcribeClientAudio } from './src/server/gemini.ts';
@@ -65,6 +85,7 @@ import {
   ADDON_PACKAGES,
   LGPD_TERM_CURRENT,
   PRODUCT_PRICE_CENTS,
+  type AsaasEnvironment,
   type CaseAttachment,
   type ConfirmedDeadline,
   type FeeProposal,
@@ -111,6 +132,61 @@ function verifyBackupCronSecret(headerValue: string | undefined): boolean {
   const b = Buffer.from(expected);
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
+}
+
+function resolveAvatixPayWebhookUrl(req: Request): string {
+  const envUrl = process.env.APP_URL?.trim();
+  if (envUrl) {
+    const clean = envUrl.replace(/\/+$/, '');
+    const isLocal = /^http:\/\/(localhost|127\.0\.0\.1)/i.test(clean);
+    const httpsBase = isLocal ? clean : clean.replace(/^http:\/\//i, 'https://');
+    return `${httpsBase}/api/webhooks/avatix-pay`;
+  }
+  const forwardedHost = req.headers['x-forwarded-host'];
+  const hostHeader = Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost || req.headers.host;
+  if (hostHeader && typeof hostHeader === 'string') {
+    const cleanHost = hostHeader.split(',')[0].trim();
+    const isLocal = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(cleanHost);
+    const proto = isLocal ? 'http' : 'https';
+    return `${proto}://${cleanHost}/api/webhooks/avatix-pay`;
+  }
+  return 'https://justriagem.avatix.com.br/api/webhooks/avatix-pay';
+}
+
+function normalizeAsaasEnv(value: unknown): AsaasEnvironment | null {
+  if (value === 'sandbox' || value === 'production') return value;
+  return null;
+}
+
+function doesAsaasStatusMatchEvent(eventType: string, asaasStatus: string): boolean {
+  const s = asaasStatus.toUpperCase();
+  if (eventType === 'PAYMENT_CONFIRMED' || eventType === 'PAYMENT_RECEIVED' || eventType === 'PAYMENT_RECEIVED_IN_CASH') {
+    return ['CONFIRMED', 'RECEIVED', 'RECEIVED_IN_CASH', 'DUNNING_RECEIVED'].includes(s);
+  }
+  if (eventType === 'PAYMENT_OVERDUE') {
+    return s === 'OVERDUE' || ['CONFIRMED', 'RECEIVED', 'RECEIVED_IN_CASH'].includes(s);
+  }
+  if (eventType === 'PAYMENT_DELETED') {
+    return true;
+  }
+  if (
+    eventType === 'PAYMENT_REFUNDED' ||
+    eventType === 'PAYMENT_PARTIALLY_REFUNDED' ||
+    eventType === 'PAYMENT_RECEIVED_IN_CASH_UNDONE'
+  ) {
+    return s.includes('REFUND') || s === 'RECEIVED_IN_CASH_UNDONE';
+  }
+  if (
+    eventType === 'PAYMENT_CHARGEBACK_REQUESTED' ||
+    eventType === 'PAYMENT_CHARGEBACK_DISPUTE' ||
+    eventType === 'PAYMENT_AWAITING_CHARGEBACK_REVERSAL'
+  ) {
+    return s.includes('CHARGEBACK');
+  }
+  if (eventType === 'PAYMENT_CHARGEBACK_REVERSAL') {
+    return ['CONFIRMED', 'RECEIVED', 'RECEIVED_IN_CASH'].includes(s);
+  }
+  return true;
 }
 
 const requireAuth = wrapAsync(async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
@@ -422,6 +498,8 @@ async function startServer() {
           getOrdersByOffice(office.id),
         ]);
 
+      const avatixCfg = await getAvatixPayRuntimeConfig();
+
       res.json({
         office,
         user: lawyer,
@@ -435,7 +513,7 @@ async function startServer() {
         consentRecords,
         latestOrder: orders[0] ?? null,
         orders,
-        asaasConfigured: isAsaasConfigured(),
+        asaasConfigured: Boolean(avatixCfg) || isAsaasConfigured(),
       });
     })
   );
@@ -560,17 +638,43 @@ async function startServer() {
         ? addonDef.creditAudioMinutes * 60
         : 0;
 
+      const avatixCfg = await getAvatixPayRuntimeConfig();
+      const appCode = avatixCfg?.appCode || 'JUSTRIAGEM';
+      let createdWithKey: string | null = null;
+
       try {
         const orderId = `ord-${crypto.randomUUID().slice(0, 8)}`;
-        const asaasResult = await createAsaasSinglePaymentCheckout({
-          officeId: office.id,
-          officeName: office.name,
-          ownerEmail: office.ownerEmail,
-          ownerCpfCnpj: doc,
-          amountCents,
-          externalReference: orderId,
-          description,
-        });
+        const externalReference = buildExternalReference(appCode, orderId);
+        let asaasResult;
+        let integrationSource: 'avatix_pay' | 'legacy' = 'legacy';
+        let environment: AsaasEnvironment | undefined;
+
+        if (avatixCfg) {
+          createdWithKey = avatixCfg.apiKey;
+          integrationSource = 'avatix_pay';
+          environment = avatixCfg.environment;
+          asaasResult = await createAsaasPaymentWithConfig({
+            apiKey: avatixCfg.apiKey,
+            environment: avatixCfg.environment,
+            officeId: office.id,
+            officeName: office.name,
+            ownerEmail: office.ownerEmail,
+            ownerCpfCnpj: doc,
+            amountCents,
+            externalReference,
+            description,
+          });
+        } else {
+          asaasResult = await createAsaasSinglePaymentCheckout({
+            officeId: office.id,
+            officeName: office.name,
+            ownerEmail: office.ownerEmail,
+            ownerCpfCnpj: doc,
+            amountCents,
+            externalReference,
+            description,
+          });
+        }
 
         const order: PurchaseOrder = {
           id: orderId,
@@ -592,6 +696,10 @@ async function startServer() {
           orderType,
           description,
           creditAudioSeconds: creditAudioSeconds > 0 ? creditAudioSeconds : undefined,
+          externalReference,
+          environment,
+          integrationSource,
+          billingLifecycleState: 'pendente',
         };
         await savePurchaseOrder(order);
 
@@ -605,7 +713,7 @@ async function startServer() {
           officeId: office.id,
           userId: lawyer.id,
           userName: lawyer.name,
-          action: `Iniciou checkout Asaas: ${description} (${(amountCents / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })})`,
+          action: `Iniciou checkout Asaas (${integrationSource === 'avatix_pay' ? 'Avatix Pay' : 'Legado'}): ${description} (${(amountCents / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })})`,
           targetType: 'billing',
           targetId: order.id,
           targetLabel: office.name,
@@ -613,9 +721,98 @@ async function startServer() {
 
         res.status(201).json({ order });
       } catch (err) {
-        const message =
-          err instanceof Error ? err.message : 'Não foi possível gerar cobrança no Asaas.';
-        res.status(503).json({ error: message });
+        const message = sanitizeIntegrationError(err, [createdWithKey, avatixCfg?.webhookToken]);
+        res.status(503).json({ error: message || 'Não foi possível gerar cobrança no Asaas.' });
+      }
+    })
+  );
+
+  // Create recurring subscription in backend (externalReference: JUSTRIAGEM|ID_INTERNO; NO webhooks created in Asaas)
+  app.post(
+    '/api/billing/subscription',
+    requireOfficeUser,
+    wrapAsync(async (req: AuthenticatedRequest, res) => {
+      const session = req.authSession!;
+      const { lawyer, office } = await getLawyerAndOffice(session);
+
+      if (office.status !== 'ativo') {
+        res.status(403).json({
+          error: 'Adquira primeiro a licença definitiva (R$ 400) para ativar assinatura de manutenção trimestral.',
+        });
+        return;
+      }
+
+      const avatixCfg = await getAvatixPayRuntimeConfig();
+      if (!avatixCfg) {
+        res.status(503).json({
+          error: 'Integração Asaas / Avatix Pay ainda não configurada pelo administrador.',
+        });
+        return;
+      }
+
+      const { ownerCpfCnpj } = req.body ?? {};
+      const doc =
+        typeof ownerCpfCnpj === 'string' && ownerCpfCnpj.trim()
+          ? ownerCpfCnpj.trim()
+          : office.ownerDocument;
+      if (!doc) {
+        res.status(400).json({ error: 'Informe o CPF ou CNPJ para emissão da assinatura.' });
+        return;
+      }
+
+      const pkg = ADDON_PACKAGES.quarterly_plan;
+      const orderId = `ord-${crypto.randomUUID().slice(0, 8)}`;
+      const externalReference = buildExternalReference(avatixCfg.appCode, orderId);
+
+      try {
+        const subResult = await createAsaasSubscriptionWithConfig({
+          apiKey: avatixCfg.apiKey,
+          environment: avatixCfg.environment,
+          officeId: office.id,
+          officeName: office.name,
+          ownerEmail: office.ownerEmail,
+          ownerCpfCnpj: doc,
+          valueCents: pkg.amountCents,
+          cycle: 'QUARTERLY',
+          externalReference,
+          description: pkg.description,
+        });
+
+        await applySubscriptionEventOrdered({
+          subscriptionId: subResult.subscriptionId,
+          officeId: office.id,
+          orderId,
+          externalReference,
+          environment: avatixCfg.environment,
+          eventId: `sub-create:${subResult.subscriptionId}`,
+          eventType: 'SUBSCRIPTION_CREATED',
+          eventCreatedAt: new Date().toISOString(),
+          status: subResult.status,
+          valueCents: pkg.amountCents,
+          cycle: subResult.cycle,
+        });
+
+        await appendAccessLog({
+          officeId: office.id,
+          userId: lawyer.id,
+          userName: lawyer.name,
+          action: `Criou assinatura trimestral via Avatix Pay (${externalReference})`,
+          targetType: 'billing',
+          targetId: subResult.subscriptionId,
+          targetLabel: office.name,
+        });
+
+        res.status(201).json({
+          subscriptionId: subResult.subscriptionId,
+          externalReference,
+          status: subResult.status,
+          cycle: subResult.cycle,
+          nextDueDate: subResult.nextDueDate,
+          environment: avatixCfg.environment,
+        });
+      } catch (err) {
+        const message = sanitizeIntegrationError(err, [avatixCfg.apiKey, avatixCfg.webhookToken]);
+        res.status(503).json({ error: message || 'Não foi possível criar assinatura no Asaas.' });
       }
     })
   );
@@ -625,7 +822,10 @@ async function startServer() {
     requireOfficeUser,
     wrapAsync(async (req: AuthenticatedRequest, res) => {
       const { office } = await getLawyerAndOffice(req.authSession!);
-      const orders = await getOrdersByOffice(office.id);
+      const [orders, avatixCfg] = await Promise.all([
+        getOrdersByOffice(office.id),
+        getAvatixPayRuntimeConfig(),
+      ]);
       const requestedOrderId =
         typeof req.query.orderId === 'string' ? req.query.orderId.trim() : '';
       const requestedType =
@@ -644,11 +844,421 @@ async function startServer() {
         order,
         orders,
         usage: buildOfficeUsageSummary(office),
-        asaasConfigured: isAsaasConfigured(),
+        asaasConfigured: Boolean(avatixCfg) || isAsaasConfigured(),
       });
     })
   );
 
+  // ---------- Avatix Pay Webhook Receptor (Authoritative verification + persist before 200) ----------
+  app.post(
+    '/api/webhooks/avatix-pay',
+    wrapAsync(async (req, res) => {
+      const tokenHeader = req.headers['asaas-access-token'];
+      const receivedToken = Array.isArray(tokenHeader) ? tokenHeader[0] : tokenHeader;
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const rawEvent = typeof body.event === 'string' ? body.event.trim() : '';
+      const rawEventId = typeof body.id === 'string' ? body.id.trim() : '';
+      const rawDateCreated = typeof body.dateCreated === 'string' ? body.dateCreated.trim() : null;
+      const paymentObj =
+        body.payment && typeof body.payment === 'object'
+          ? (body.payment as Record<string, unknown>)
+          : null;
+      const subscriptionObj =
+        body.subscription && typeof body.subscription === 'object'
+          ? (body.subscription as Record<string, unknown>)
+          : null;
+
+      const paymentId = typeof paymentObj?.id === 'string' ? paymentObj.id.trim() : null;
+      const subscriptionId =
+        typeof subscriptionObj?.id === 'string'
+          ? subscriptionObj.id.trim()
+          : typeof paymentObj?.subscription === 'string'
+            ? paymentObj.subscription.trim()
+            : null;
+      const externalReference =
+        typeof paymentObj?.externalReference === 'string'
+          ? paymentObj.externalReference.trim()
+          : typeof subscriptionObj?.externalReference === 'string'
+            ? subscriptionObj.externalReference.trim()
+            : null;
+
+      const safeEventId =
+        rawEventId ||
+        `${rawEvent || 'unknown'}:${paymentId || subscriptionId || 'sem-id'}:${rawDateCreated || Date.now()}`;
+      const receivedAt = new Date().toISOString();
+      const payloadSanitized = buildSanitizedWebhookPayload(body);
+
+      const matchedCfg = await findAvatixPayConfigByWebhookToken(receivedToken);
+      if (!matchedCfg) {
+        if (rawEvent) {
+          await saveWebhookEvent({
+            eventId: `rejected-${safeEventId}`,
+            eventType: rawEvent,
+            environment: 'sandbox',
+            appCode: null,
+            paymentId,
+            subscriptionId,
+            externalReference,
+            processingStatus: 'rejected',
+            outcomeMessage: 'Token asaas-access-token ausente ou inválido.',
+            receivedAt,
+            processedAt: new Date().toISOString(),
+            eventCreatedAt: rawDateCreated,
+            isTest: false,
+            payloadSanitized,
+          });
+        }
+        res.status(401).json({ error: 'Token asaas-access-token inválido.' });
+        return;
+      }
+
+      if (!rawEvent) {
+        await saveWebhookEvent({
+          eventId: safeEventId,
+          eventType: 'INVALID_PAYLOAD',
+          environment: matchedCfg.environment,
+          appCode: matchedCfg.appCode,
+          paymentId,
+          subscriptionId,
+          externalReference,
+          processingStatus: 'rejected',
+          outcomeMessage: 'Campo "event" ausente no JSON recebido.',
+          receivedAt,
+          processedAt: new Date().toISOString(),
+          eventCreatedAt: rawDateCreated,
+          isTest: false,
+          payloadSanitized,
+        });
+        res.status(400).json({ error: 'Payload de webhook inválido.' });
+        return;
+      }
+
+      await recordAvatixPayWebhookTimestamp(matchedCfg.environment);
+
+      // Ignore events explicitly belonging to another application code
+      const parsedRef = parseExternalReference(externalReference);
+      if (parsedRef && parsedRef.appCode !== matchedCfg.appCode) {
+        await saveWebhookEvent({
+          eventId: safeEventId,
+          eventType: rawEvent,
+          environment: matchedCfg.environment,
+          appCode: parsedRef.appCode,
+          paymentId,
+          subscriptionId,
+          externalReference,
+          processingStatus: 'ignored',
+          outcomeMessage: `Evento ignorado: código "${parsedRef.appCode}" diferente de "${matchedCfg.appCode}".`,
+          receivedAt,
+          processedAt: new Date().toISOString(),
+          eventCreatedAt: rawDateCreated,
+          isTest: false,
+          payloadSanitized,
+        });
+        res.status(200).json({ ok: true, status: 'ignored', reason: 'app_code_mismatch' });
+        return;
+      }
+
+      // Check eventId idempotency BEFORE side effects
+      const existingEvent = await getWebhookEventByEventId(safeEventId);
+      if (
+        existingEvent &&
+        (existingEvent.processingStatus === 'processed' ||
+          existingEvent.processingStatus === 'idempotent' ||
+          existingEvent.processingStatus === 'ignored')
+      ) {
+        res.status(200).json({
+          ok: true,
+          idempotent: true,
+          status: existingEvent.processingStatus,
+        });
+        return;
+      }
+
+      // Branch A: Payment events (authoritative confirmation in Asaas BEFORE granting access)
+      if (rawEvent.startsWith('PAYMENT_') && paymentId) {
+        const order = await findOrderByExternalReferenceOrPaymentId({
+          externalReference,
+          asaasPaymentId: paymentId,
+        });
+
+        if (!order) {
+          await saveWebhookEvent({
+            eventId: safeEventId,
+            eventType: rawEvent,
+            environment: matchedCfg.environment,
+            appCode: matchedCfg.appCode,
+            paymentId,
+            subscriptionId,
+            externalReference,
+            processingStatus: 'ignored',
+            outcomeMessage: 'Nenhum pedido interno localizado para esta cobrança.',
+            receivedAt,
+            processedAt: new Date().toISOString(),
+            eventCreatedAt: rawDateCreated,
+            isTest: false,
+            payloadSanitized,
+          });
+          res.status(200).json({ ok: true, status: 'ignored', reason: 'order_not_found' });
+          return;
+        }
+
+        if (!matchedCfg.apiKey) {
+          await saveWebhookEvent({
+            eventId: safeEventId,
+            eventType: rawEvent,
+            environment: matchedCfg.environment,
+            appCode: matchedCfg.appCode,
+            paymentId,
+            subscriptionId,
+            externalReference,
+            processingStatus: 'error',
+            outcomeMessage: 'Chave de API do Asaas ausente para confirmar cobrança antes de liberar acesso.',
+            receivedAt,
+            processedAt: null,
+            eventCreatedAt: rawDateCreated,
+            isTest: false,
+            payloadSanitized,
+          });
+          res.status(503).json({ error: 'Chave de API do Asaas não configurada para validação.' });
+          return;
+        }
+
+        let verifiedPayment;
+        try {
+          verifiedPayment = await fetchAsaasPaymentById({
+            apiKey: matchedCfg.apiKey,
+            environment: matchedCfg.environment,
+            paymentId,
+          });
+        } catch (err) {
+          const safeMsg = sanitizeIntegrationError(err, [matchedCfg.apiKey, matchedCfg.webhookToken]);
+          await saveWebhookEvent({
+            eventId: safeEventId,
+            eventType: rawEvent,
+            environment: matchedCfg.environment,
+            appCode: matchedCfg.appCode,
+            paymentId,
+            subscriptionId,
+            externalReference,
+            processingStatus: 'error',
+            outcomeMessage: safeMsg,
+            receivedAt,
+            processedAt: null,
+            eventCreatedAt: rawDateCreated,
+            isTest: false,
+            payloadSanitized,
+          });
+          res.status(503).json({ error: 'Não foi possível confirmar a cobrança no Asaas agora. Tente reenviar.' });
+          return;
+        }
+
+        // Verify ALL 5 invariants: payment id, externalReference, customer, value, and status
+        const expectedRef = order.externalReference || null;
+        const verifiedParsedRef = parseExternalReference(verifiedPayment.externalReference);
+        const refValid = expectedRef
+          ? verifiedPayment.externalReference === expectedRef
+          : verifiedParsedRef
+            ? verifiedParsedRef.appCode === matchedCfg.appCode && verifiedParsedRef.internalId === order.id
+            : true;
+        const customerValid = !order.asaasCustomerId || verifiedPayment.customer === order.asaasCustomerId;
+        const valueValid = Math.round(verifiedPayment.value * 100) === order.amountCents;
+        const statusValid = doesAsaasStatusMatchEvent(rawEvent, verifiedPayment.status);
+
+        if (verifiedPayment.id !== paymentId || !refValid || !customerValid || !valueValid || !statusValid) {
+          const mismatchReasons: string[] = [];
+          if (verifiedPayment.id !== paymentId) mismatchReasons.push('id da cobrança divergente');
+          if (!refValid) mismatchReasons.push('externalReference divergente');
+          if (!customerValid) mismatchReasons.push('cliente divergente');
+          if (!valueValid) mismatchReasons.push('valor divergente');
+          if (!statusValid) mismatchReasons.push(`situação Asaas (${verifiedPayment.status}) incompatível com ${rawEvent}`);
+
+          const outcomeMessage = `Verificação no Asaas recusada: ${mismatchReasons.join('; ')}.`;
+          await saveWebhookEvent({
+            eventId: safeEventId,
+            eventType: rawEvent,
+            environment: matchedCfg.environment,
+            appCode: matchedCfg.appCode,
+            paymentId,
+            subscriptionId,
+            externalReference: verifiedPayment.externalReference ?? externalReference,
+            processingStatus: 'rejected',
+            outcomeMessage,
+            receivedAt,
+            processedAt: new Date().toISOString(),
+            eventCreatedAt: rawDateCreated,
+            isTest: false,
+            payloadSanitized,
+          });
+          res.status(200).json({ ok: false, status: 'rejected', reason: mismatchReasons });
+          return;
+        }
+
+        const outcome = await applyVerifiedPaymentEventIdempotent({
+          order,
+          asaasPaymentId: verifiedPayment.id,
+          eventId: safeEventId,
+          eventType: rawEvent,
+          eventCreatedAt: rawDateCreated,
+          asaasStatus: verifiedPayment.status,
+          environment: matchedCfg.environment,
+        });
+
+        // Persist event BEFORE returning HTTP 200
+        await saveWebhookEvent({
+          eventId: safeEventId,
+          eventType: rawEvent,
+          environment: matchedCfg.environment,
+          appCode: matchedCfg.appCode,
+          paymentId: verifiedPayment.id,
+          subscriptionId: verifiedPayment.subscription ?? subscriptionId,
+          externalReference: verifiedPayment.externalReference ?? externalReference,
+          processingStatus: outcome.status,
+          outcomeMessage: outcome.message,
+          receivedAt,
+          processedAt: new Date().toISOString(),
+          eventCreatedAt: rawDateCreated,
+          isTest: false,
+          payloadSanitized,
+        });
+
+        res.status(200).json({
+          ok: true,
+          status: outcome.status,
+          idempotent: outcome.status === 'idempotent',
+          orderType: outcome.order.orderType ?? 'license',
+          billingLifecycleState: outcome.order.billingLifecycleState ?? 'confirmado',
+        });
+        return;
+      }
+
+      // Branch B: Subscription events (ordered by event timestamp)
+      if (rawEvent.startsWith('SUBSCRIPTION_') && subscriptionId) {
+        let verifiedStatus =
+          typeof subscriptionObj?.status === 'string' ? subscriptionObj.status : 'UNKNOWN';
+        let verifiedValueCents =
+          typeof subscriptionObj?.value === 'number' ? Math.round(subscriptionObj.value * 100) : 0;
+        let verifiedCycle =
+          typeof subscriptionObj?.cycle === 'string' ? subscriptionObj.cycle : 'QUARTERLY';
+        let verifiedRef = externalReference || '';
+
+        if (matchedCfg.apiKey) {
+          try {
+            const fetchedSub = await fetchAsaasSubscriptionById({
+              apiKey: matchedCfg.apiKey,
+              environment: matchedCfg.environment,
+              subscriptionId,
+            });
+            verifiedStatus = fetchedSub.status;
+            verifiedValueCents = Math.round(fetchedSub.value * 100);
+            verifiedCycle = fetchedSub.cycle;
+            verifiedRef = fetchedSub.externalReference ?? verifiedRef;
+          } catch (err) {
+            const safeMsg = sanitizeIntegrationError(err, [matchedCfg.apiKey, matchedCfg.webhookToken]);
+            await saveWebhookEvent({
+              eventId: safeEventId,
+              eventType: rawEvent,
+              environment: matchedCfg.environment,
+              appCode: matchedCfg.appCode,
+              paymentId,
+              subscriptionId,
+              externalReference,
+              processingStatus: 'error',
+              outcomeMessage: safeMsg,
+              receivedAt,
+              processedAt: null,
+              eventCreatedAt: rawDateCreated,
+              isTest: false,
+              payloadSanitized,
+            });
+            res.status(503).json({ error: 'Não foi possível confirmar a assinatura no Asaas agora.' });
+            return;
+          }
+        }
+
+        const subParsedRef = parseExternalReference(verifiedRef);
+        if (subParsedRef && subParsedRef.appCode !== matchedCfg.appCode) {
+          await saveWebhookEvent({
+            eventId: safeEventId,
+            eventType: rawEvent,
+            environment: matchedCfg.environment,
+            appCode: subParsedRef.appCode,
+            paymentId,
+            subscriptionId,
+            externalReference: verifiedRef,
+            processingStatus: 'ignored',
+            outcomeMessage: `Assinatura pertence a outro código de aplicativo (${subParsedRef.appCode}).`,
+            receivedAt,
+            processedAt: new Date().toISOString(),
+            eventCreatedAt: rawDateCreated,
+            isTest: false,
+            payloadSanitized,
+          });
+          res.status(200).json({ ok: true, status: 'ignored' });
+          return;
+        }
+
+        const relatedOrder = verifiedRef
+          ? await findOrderByExternalReferenceOrPaymentId({ externalReference: verifiedRef })
+          : null;
+
+        const subOutcome = await applySubscriptionEventOrdered({
+          subscriptionId,
+          officeId: relatedOrder?.officeId ?? '',
+          orderId: relatedOrder?.id ?? subParsedRef?.internalId ?? null,
+          externalReference: verifiedRef,
+          environment: matchedCfg.environment,
+          eventId: safeEventId,
+          eventType: rawEvent,
+          eventCreatedAt: rawDateCreated,
+          status: verifiedStatus,
+          valueCents: verifiedValueCents,
+          cycle: verifiedCycle,
+        });
+
+        // Persist event BEFORE returning HTTP 200
+        await saveWebhookEvent({
+          eventId: safeEventId,
+          eventType: rawEvent,
+          environment: matchedCfg.environment,
+          appCode: matchedCfg.appCode,
+          paymentId,
+          subscriptionId,
+          externalReference: verifiedRef || null,
+          processingStatus: subOutcome.status,
+          outcomeMessage: subOutcome.message,
+          receivedAt,
+          processedAt: new Date().toISOString(),
+          eventCreatedAt: rawDateCreated,
+          isTest: false,
+          payloadSanitized,
+        });
+
+        res.status(200).json({ ok: true, status: subOutcome.status });
+        return;
+      }
+
+      // Unhandled informational event — persist BEFORE returning HTTP 200
+      await saveWebhookEvent({
+        eventId: safeEventId,
+        eventType: rawEvent,
+        environment: matchedCfg.environment,
+        appCode: matchedCfg.appCode,
+        paymentId,
+        subscriptionId,
+        externalReference,
+        processingStatus: 'ignored',
+        outcomeMessage: `Evento ${rawEvent} recebido e registrado sem alteração de acesso.`,
+        receivedAt,
+        processedAt: new Date().toISOString(),
+        eventCreatedAt: rawDateCreated,
+        isTest: false,
+        payloadSanitized,
+      });
+      res.status(200).json({ ok: true, status: 'ignored' });
+    })
+  );
+
+  // ---------- Legacy Asaas Webhook (PRESERVED until existing charges are migrated) ----------
   app.post(
     '/api/webhooks/asaas',
     wrapAsync(async (req, res) => {
@@ -707,6 +1317,130 @@ async function startServer() {
     requireAdmin,
     wrapAsync(async (_req, res) => {
       res.json(await getAdminOverview());
+    })
+  );
+
+  // ---------- Admin → Integrações → Asaas / Avatix Pay ----------
+  app.get(
+    '/api/admin/integrations/avatix-pay',
+    requireAdmin,
+    wrapAsync(async (req, res) => {
+      const payload = await getAvatixPayAdminPublicView({
+        webhookUrl: resolveAvatixPayWebhookUrl(req),
+        legacyEnvConfigured: isAsaasConfigured(),
+      });
+      res.json(payload);
+    })
+  );
+
+  app.put(
+    '/api/admin/integrations/avatix-pay',
+    requireAdmin,
+    wrapAsync(async (req: AuthenticatedRequest, res) => {
+      const env = normalizeAsaasEnv(req.body?.environment);
+      if (!env) {
+        res.status(400).json({ error: 'Selecione um ambiente válido (Sandbox ou Produção).' });
+        return;
+      }
+
+      const admin = await getLawyerById(req.authSession!.userId);
+      const { appCode, apiKey, webhookToken, setActive } = req.body ?? {};
+      const cleanApiKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+      const cleanToken = typeof webhookToken === 'string' ? webhookToken.trim() : '';
+
+      try {
+        await saveAvatixPayEnvConfig({
+          environment: env,
+          appCode: typeof appCode === 'string' ? appCode : undefined,
+          apiKey: cleanApiKey || undefined,
+          webhookToken: cleanToken || undefined,
+          setActive: Boolean(setActive),
+          adminEmail: admin?.email ?? 'comercial@avatix.com.br',
+        });
+
+        const payload = await getAvatixPayAdminPublicView({
+          webhookUrl: resolveAvatixPayWebhookUrl(req),
+          legacyEnvConfigured: isAsaasConfigured(),
+        });
+        res.json(payload);
+      } catch (err) {
+        const message = sanitizeIntegrationError(err, [cleanApiKey, cleanToken]);
+        res.status(400).json({ error: message });
+      }
+    })
+  );
+
+  app.post(
+    '/api/admin/integrations/avatix-pay/test-connection',
+    requireAdmin,
+    wrapAsync(async (req: AuthenticatedRequest, res) => {
+      const env = normalizeAsaasEnv(req.body?.environment) ?? 'sandbox';
+      const providedKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+      const runtimeCfg = await getAvatixPayRuntimeConfig(env);
+      const apiKeyToTest = providedKey || runtimeCfg?.apiKey || '';
+
+      if (!apiKeyToTest) {
+        res.status(400).json({
+          ok: false,
+          message: `Informe ou salve uma chave de API do Asaas para o ambiente ${env === 'production' ? 'Produção' : 'Sandbox'} antes de testar.`,
+        });
+        return;
+      }
+
+      const result = await testAsaasConnection({ apiKey: apiKeyToTest, environment: env });
+      await recordAvatixPayConnectionTestResult({
+        environment: env,
+        ok: result.ok,
+        message: result.message,
+      });
+
+      res.status(result.ok ? 200 : 400).json(result);
+    })
+  );
+
+  app.post(
+    '/api/admin/integrations/avatix-pay/test-webhook',
+    requireAdmin,
+    wrapAsync(async (req: AuthenticatedRequest, res) => {
+      const env = normalizeAsaasEnv(req.body?.environment) ?? 'sandbox';
+      const runtimeCfg = await getAvatixPayRuntimeConfig(env);
+      const appCode = runtimeCfg?.appCode || 'JUSTRIAGEM';
+      const now = new Date().toISOString();
+      const eventId = `test-avatix-pay-${crypto.randomUUID().slice(0, 8)}`;
+
+      await saveWebhookEvent({
+        eventId,
+        eventType: 'TEST_RECEPTION',
+        environment: env,
+        appCode,
+        paymentId: null,
+        subscriptionId: null,
+        externalReference: `${appCode}|TESTE-RECEBIMENTO`,
+        processingStatus: 'processed',
+        outcomeMessage:
+          'Teste interno de recebimento persistido com sucesso no banco antes da resposta HTTP 200 (nenhuma licença ou pedido real foi alterado).',
+        receivedAt: now,
+        processedAt: now,
+        eventCreatedAt: now,
+        isTest: true,
+        payloadSanitized: {
+          test: true,
+          environment: env,
+          appCode,
+          externalReference: `${appCode}|TESTE-RECEBIMENTO`,
+          tokenConfigured: Boolean(runtimeCfg?.webhookToken),
+        },
+      });
+      await recordAvatixPayWebhookTimestamp(env);
+
+      res.json({
+        ok: true,
+        eventId,
+        webhookUrl: resolveAvatixPayWebhookUrl(req),
+        message: runtimeCfg?.webhookToken
+          ? 'Receptor validado e evento de teste gravado com sucesso antes do HTTP 200. Nenhuma conta real foi alterada.'
+          : 'Evento de teste gravado com sucesso. Atenção: salve também o token exclusivo do aplicativo para validar requisições externas do Avatix Pay.',
+      });
     })
   );
 

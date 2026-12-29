@@ -6,9 +6,13 @@ import {
   addTeamMemberToOffice,
   adminSetOfficeStatus,
   appendAccessLog,
+  applySubscriptionEventOrdered,
+  applyVerifiedPaymentEventIdempotent,
   authenticateByEmailAndPasswordDirect,
   authenticateWithGoogle,
+  buildExternalReference,
   buildOfficeUsageSummary,
+  buildSanitizedWebhookPayload,
   COLLECTIONS,
   confirmPasswordReset,
   consumeOfficeAudioSeconds,
@@ -17,20 +21,28 @@ import {
   deleteCaseForOffice,
   exportEncryptedBackupSnapshot,
   exportOfficeBackupAndConsumeQuota,
+  findAvatixPayConfigByWebhookToken,
+  findOrderByExternalReferenceOrPaymentId,
   getAccessLogsByOffice,
   getAdminOverview,
+  getAvatixPayAdminPublicView,
+  getAvatixPayRuntimeConfig,
   getCaseByIdForOffice,
   getCasesByOffice,
   getConsentRecordsByOffice,
   getDeadlinesByOffice,
   getOfficeById,
   getSessionByToken,
+  getWebhookEventByEventId,
   listBackupSnapshots,
+  parseExternalReference,
   registerOfficeDirect,
   revokeSession,
+  saveAvatixPayEnvConfig,
   saveCaseEncrypted,
   saveDeadline,
   savePurchaseOrder,
+  saveWebhookEvent,
   setStoreAdapter,
   type StoredLegalCaseDoc,
 } from '../src/server/store.ts';
@@ -547,3 +559,344 @@ test('franquia mensal (30 min áudio / 2 backups), rollover preservando saldo ex
       ADDON_PACKAGES.quarterly_plan.amountCents
   );
 });
+
+test('Avatix Pay: credenciais separadas por ambiente, criptografadas e mascaradas, troca sem deploy e externalReference JUSTRIAGEM|ID_INTERNO', async () => {
+  const adapter = createInMemoryDbAdapter();
+  setStoreAdapter(adapter);
+  process.env.AVATIX_PAY_ENCRYPTION_KEY = 'chave-externa-teste-avatix-pay-2026';
+
+  // Salva Sandbox e Produção separadamente
+  await saveAvatixPayEnvConfig({
+    environment: 'sandbox',
+    appCode: 'justriagem',
+    apiKey: '$aact_sandbox_SECRETKEY_1234',
+    webhookToken: 'whsec_sandbox_TOKEN_9876',
+    setActive: true,
+    adminEmail: ADMIN_EMAIL,
+  });
+
+  await saveAvatixPayEnvConfig({
+    environment: 'production',
+    appCode: 'JUSTRIAGEM',
+    apiKey: '$aact_prod_SECRETKEY_5678',
+    webhookToken: 'whsec_prod_TOKEN_4321',
+    setActive: false,
+    adminEmail: ADMIN_EMAIL,
+  });
+
+  // Public view mascara segredos e nunca expõe texto claro
+  const view = await getAvatixPayAdminPublicView({
+    webhookUrl: 'https://justriagem.avatix.com.br/api/webhooks/avatix-pay',
+    legacyEnvConfigured: false,
+  });
+  assert.equal(view.activeEnvironment, 'sandbox');
+  assert.equal(view.encryptionKeyConfigured, true);
+  assert.equal(view.environments.sandbox.appCode, 'JUSTRIAGEM');
+  assert.equal(view.environments.sandbox.apiKeyMasked, '••••••••1234');
+  assert.equal(view.environments.sandbox.webhookTokenMasked, '••••••••9876');
+  assert.equal(view.environments.production.apiKeyMasked, '••••••••5678');
+  assert.equal(view.environments.production.webhookTokenMasked, '••••••••4321');
+  const serializedView = JSON.stringify(view);
+  assert.equal(serializedView.includes('SECRETKEY_1234'), false);
+  assert.equal(serializedView.includes('SECRETKEY_5678'), false);
+  assert.equal(serializedView.includes('TOKEN_9876'), false);
+  assert.equal(serializedView.includes('TOKEN_4321'), false);
+
+  // Registro bruto no banco também não contém texto claro
+  const rawDocs = await adapter.queryDocs<Record<string, unknown>>(COLLECTIONS.integrationSettings);
+  const rawStr = JSON.stringify(rawDocs);
+  assert.equal(rawStr.includes('SECRETKEY_1234'), false);
+  assert.equal(rawStr.includes('TOKEN_9876'), false);
+
+  // Trocar código ou ambiente ativo sem reenviar chave preserva segredo existente
+  await saveAvatixPayEnvConfig({
+    environment: 'production',
+    setActive: true,
+    adminEmail: ADMIN_EMAIL,
+  });
+  const activeProd = await getAvatixPayRuntimeConfig();
+  assert.equal(activeProd?.environment, 'production');
+  assert.equal(activeProd?.apiKey, '$aact_prod_SECRETKEY_5678');
+
+  // Substitui chave de Sandbox sem deploy e sem afetar Produção
+  await saveAvatixPayEnvConfig({
+    environment: 'sandbox',
+    apiKey: '$aact_sandbox_NEWKEY_9999',
+    adminEmail: ADMIN_EMAIL,
+  });
+  const sbRuntime = await getAvatixPayRuntimeConfig('sandbox');
+  assert.equal(sbRuntime?.apiKey, '$aact_sandbox_NEWKEY_9999');
+  assert.equal(sbRuntime?.webhookToken, 'whsec_sandbox_TOKEN_9876');
+  assert.equal((await getAvatixPayRuntimeConfig('production'))?.apiKey, '$aact_prod_SECRETKEY_5678');
+
+  // Validação de token em tempo constante identifica ambiente correto
+  assert.equal((await findAvatixPayConfigByWebhookToken('whsec_sandbox_TOKEN_9876'))?.environment, 'sandbox');
+  assert.equal((await findAvatixPayConfigByWebhookToken('whsec_prod_TOKEN_4321'))?.environment, 'production');
+  assert.equal(await findAvatixPayConfigByWebhookToken('token_invalido'), null);
+
+  // externalReference format JUSTRIAGEM|ID_INTERNO
+  const extRef = buildExternalReference('justriagem', 'ord-abc123');
+  assert.equal(extRef, 'JUSTRIAGEM|ord-abc123');
+  assert.deepEqual(parseExternalReference(extRef), {
+    appCode: 'JUSTRIAGEM',
+    internalId: 'ord-abc123',
+  });
+
+  // Admin logs não registram segredos
+  const overview = await getAdminOverview();
+  const logsStr = JSON.stringify(overview.adminLogs);
+  assert.equal(logsStr.includes('SECRETKEY'), false);
+  assert.equal(logsStr.includes('NEWKEY_9999'), false);
+  assert.equal(logsStr.includes('TOKEN_9876'), false);
+});
+
+test('Avatix Pay: persistência sanitizada, idempotência PAYMENT_CONFIRMED + PAYMENT_RECEIVED, atraso, cancelamento, estorno, chargeback e assinaturas fora de ordem', async () => {
+  const adapter = createInMemoryDbAdapter();
+  setStoreAdapter(adapter);
+
+  const created = await authenticateWithGoogle({
+    email: 'avatixpay@escritorio.com.br',
+    name: 'Dr. Marcos Avatix',
+    uid: 'uid-avatix-test',
+    emailVerified: true,
+  });
+  const office = created.office!;
+
+  // Sanitização remove campos sensíveis do payload antes de persistir webhookEvents
+  const sanitized = buildSanitizedWebhookPayload({
+    event: 'PAYMENT_CONFIRMED',
+    access_token: 'SEGREDO_NAO_GRAVAR',
+    payment: { id: 'pay_av_1', externalReference: 'JUSTRIAGEM|ord-av-1', apiKey: 'CHAVE_OCULTA' },
+  });
+  assert.equal(sanitized.access_token, '[OCULTO]');
+  assert.equal((sanitized.payment as Record<string, unknown>).apiKey, '[OCULTO]');
+
+  // Cria pedido de licença com externalReference JUSTRIAGEM|ID_INTERNO
+  const licenseOrder: PurchaseOrder = {
+    id: 'ord-av-1',
+    officeId: office.id,
+    officeName: office.name,
+    ownerEmail: office.ownerEmail,
+    asaasCustomerId: 'cus_av_1',
+    asaasPaymentId: 'pay_av_1',
+    checkoutUrl: null,
+    pixQrCodeBase64: null,
+    pixCopyPaste: null,
+    amountCents: PRODUCT_PRICE_CENTS,
+    status: 'pendente',
+    createdAt: '2026-12-20T10:00:00.000Z',
+    paidAt: null,
+    receiptCode: null,
+    processedEventIds: [],
+    confirmationEmailSentAt: null,
+    orderType: 'license',
+    externalReference: 'JUSTRIAGEM|ord-av-1',
+    environment: 'sandbox',
+    integrationSource: 'avatix_pay',
+    billingLifecycleState: 'pendente',
+  };
+  await savePurchaseOrder(licenseOrder);
+
+  // Busca por externalReference encontra pedido corretamente
+  const found = await findOrderByExternalReferenceOrPaymentId({
+    externalReference: 'JUSTRIAGEM|ord-av-1',
+  });
+  assert.equal(found?.id, 'ord-av-1');
+
+  // 1. Atraso antes de pagar
+  const overdueRes = await applyVerifiedPaymentEventIdempotent({
+    order: found!,
+    asaasPaymentId: 'pay_av_1',
+    eventId: 'evt-overdue-1',
+    eventType: 'PAYMENT_OVERDUE',
+    eventCreatedAt: '2026-12-21T10:00:00.000Z',
+    asaasStatus: 'OVERDUE',
+    environment: 'sandbox',
+  });
+  assert.equal(overdueRes.status, 'processed');
+  assert.equal(overdueRes.order.billingLifecycleState, 'atrasado');
+
+  // 2. PAYMENT_CONFIRMED libera acesso
+  const confirmedRes = await applyVerifiedPaymentEventIdempotent({
+    order: overdueRes.order,
+    asaasPaymentId: 'pay_av_1',
+    eventId: 'evt-conf-1',
+    eventType: 'PAYMENT_CONFIRMED',
+    eventCreatedAt: '2026-12-22T10:00:00.000Z',
+    asaasStatus: 'CONFIRMED',
+    environment: 'sandbox',
+  });
+  assert.equal(confirmedRes.status, 'processed');
+  assert.equal(confirmedRes.office?.status, 'ativo');
+  assert.equal(confirmedRes.order.billingLifecycleState, 'confirmado');
+
+  // 3. PAYMENT_RECEIVED para a MESMA cobrança é idempotente (não reativa nem duplica)
+  const receivedRes = await applyVerifiedPaymentEventIdempotent({
+    order: confirmedRes.order,
+    asaasPaymentId: 'pay_av_1',
+    eventId: 'evt-recv-1',
+    eventType: 'PAYMENT_RECEIVED',
+    eventCreatedAt: '2026-12-22T10:05:00.000Z',
+    asaasStatus: 'RECEIVED',
+    environment: 'sandbox',
+  });
+  assert.equal(receivedRes.status, 'idempotent');
+
+  // 4. Persiste evento em webhookEvents e valida leitura idempotente
+  await saveWebhookEvent({
+    eventId: 'evt-conf-1',
+    eventType: 'PAYMENT_CONFIRMED',
+    environment: 'sandbox',
+    appCode: 'JUSTRIAGEM',
+    paymentId: 'pay_av_1',
+    subscriptionId: null,
+    externalReference: 'JUSTRIAGEM|ord-av-1',
+    processingStatus: 'processed',
+    outcomeMessage: 'Confirmado',
+    receivedAt: '2026-12-22T10:00:01.000Z',
+    processedAt: '2026-12-22T10:00:02.000Z',
+    eventCreatedAt: '2026-12-22T10:00:00.000Z',
+    isTest: false,
+    payloadSanitized: sanitized,
+  });
+  assert.equal((await getWebhookEventByEventId('evt-conf-1'))?.processingStatus, 'processed');
+
+  // 5. Chargeback bloqueia acesso e revoga sessões; reversão restaurada
+  const cbRes = await applyVerifiedPaymentEventIdempotent({
+    order: receivedRes.order,
+    asaasPaymentId: 'pay_av_1',
+    eventId: 'evt-cb-1',
+    eventType: 'PAYMENT_CHARGEBACK_REQUESTED',
+    eventCreatedAt: '2026-12-23T10:00:00.000Z',
+    asaasStatus: 'CHARGEBACK_REQUESTED',
+    environment: 'sandbox',
+  });
+  assert.equal(cbRes.status, 'processed');
+  assert.equal(cbRes.order.billingLifecycleState, 'chargeback');
+  assert.equal(cbRes.office?.status, 'bloqueado');
+  assert.equal(await getSessionByToken(created.session!.token), null);
+
+  const cbRevRes = await applyVerifiedPaymentEventIdempotent({
+    order: cbRes.order,
+    asaasPaymentId: 'pay_av_1',
+    eventId: 'evt-cbrev-1',
+    eventType: 'PAYMENT_CHARGEBACK_REVERSAL',
+    eventCreatedAt: '2026-12-24T10:00:00.000Z',
+    asaasStatus: 'RECEIVED',
+    environment: 'sandbox',
+  });
+  assert.equal(cbRevRes.status, 'processed');
+  assert.equal(cbRevRes.office?.status, 'ativo');
+
+  // 6. Estorno em pacote de áudio nunca deixa saldo negativo
+  const packOrder: PurchaseOrder = {
+    id: 'ord-av-pack',
+    officeId: office.id,
+    officeName: office.name,
+    ownerEmail: office.ownerEmail,
+    asaasCustomerId: 'cus_av_1',
+    asaasPaymentId: 'pay_av_pack',
+    checkoutUrl: null,
+    pixQrCodeBase64: null,
+    pixCopyPaste: null,
+    amountCents: ADDON_PACKAGES.audio_pack_60.amountCents,
+    status: 'pendente',
+    createdAt: '2026-12-25T10:00:00.000Z',
+    paidAt: null,
+    receiptCode: null,
+    processedEventIds: [],
+    confirmationEmailSentAt: null,
+    orderType: 'audio_pack_60',
+    creditAudioSeconds: 3600,
+    externalReference: 'JUSTRIAGEM|ord-av-pack',
+    environment: 'sandbox',
+    integrationSource: 'avatix_pay',
+  };
+  await savePurchaseOrder(packOrder);
+  const packPaid = await applyVerifiedPaymentEventIdempotent({
+    order: packOrder,
+    asaasPaymentId: 'pay_av_pack',
+    eventId: 'evt-pack-conf',
+    eventType: 'PAYMENT_CONFIRMED',
+    eventCreatedAt: '2026-12-25T10:01:00.000Z',
+    asaasStatus: 'CONFIRMED',
+    environment: 'sandbox',
+  });
+  const packPaidDup = await applyVerifiedPaymentEventIdempotent({
+    order: packPaid.order,
+    asaasPaymentId: 'pay_av_pack',
+    eventId: 'evt-pack-recv',
+    eventType: 'PAYMENT_RECEIVED',
+    eventCreatedAt: '2026-12-25T10:02:00.000Z',
+    asaasStatus: 'RECEIVED',
+    environment: 'sandbox',
+  });
+  assert.equal(packPaidDup.status, 'idempotent');
+  assert.equal((await getOfficeById(office.id))?.extraAudioSecondsBalance, 3600);
+
+  await consumeOfficeAudioSeconds(office.id, 1800); // gasta parte dos 30 min mensais primeiro
+  const packRefund = await applyVerifiedPaymentEventIdempotent({
+    order: packPaidDup.order,
+    asaasPaymentId: 'pay_av_pack',
+    eventId: 'evt-pack-refund',
+    eventType: 'PAYMENT_REFUNDED',
+    eventCreatedAt: '2026-12-26T10:00:00.000Z',
+    asaasStatus: 'REFUNDED',
+    environment: 'sandbox',
+  });
+  assert.equal(packRefund.order.billingLifecycleState, 'estornado');
+  assert.equal((await getOfficeById(office.id))?.extraAudioSecondsBalance, 0);
+
+  // 7. Cancelamento de cobrança pendente
+  const cancelOrder: PurchaseOrder = {
+    ...packOrder,
+    id: 'ord-av-cancel',
+    asaasPaymentId: 'pay_av_cancel',
+    externalReference: 'JUSTRIAGEM|ord-av-cancel',
+    status: 'pendente',
+    processedEventIds: [],
+  };
+  await savePurchaseOrder(cancelOrder);
+  const cancelRes = await applyVerifiedPaymentEventIdempotent({
+    order: cancelOrder,
+    asaasPaymentId: 'pay_av_cancel',
+    eventId: 'evt-cancel-1',
+    eventType: 'PAYMENT_DELETED',
+    eventCreatedAt: '2026-12-26T12:00:00.000Z',
+    asaasStatus: 'PENDING',
+    environment: 'sandbox',
+  });
+  assert.equal(cancelRes.order.billingLifecycleState, 'cancelado');
+
+  // 8. Eventos de assinatura fora de ordem: evento antigo não sobrescreve estado mais novo
+  const subNewer = await applySubscriptionEventOrdered({
+    subscriptionId: 'sub_av_1',
+    officeId: office.id,
+    externalReference: 'JUSTRIAGEM|ord-sub-1',
+    environment: 'sandbox',
+    eventId: 'evt-sub-new',
+    eventType: 'SUBSCRIPTION_INACTIVATED',
+    eventCreatedAt: '2026-12-28T15:00:00.000Z',
+    status: 'INACTIVE',
+    valueCents: 5000,
+    cycle: 'QUARTERLY',
+  });
+  assert.equal(subNewer.status, 'processed');
+  assert.equal(subNewer.subscription.status, 'INACTIVE');
+
+  const subOlder = await applySubscriptionEventOrdered({
+    subscriptionId: 'sub_av_1',
+    officeId: office.id,
+    externalReference: 'JUSTRIAGEM|ord-sub-1',
+    environment: 'sandbox',
+    eventId: 'evt-sub-old',
+    eventType: 'SUBSCRIPTION_CREATED',
+    eventCreatedAt: '2026-12-27T09:00:00.000Z',
+    status: 'ACTIVE',
+    valueCents: 5000,
+    cycle: 'QUARTERLY',
+  });
+  assert.equal(subOlder.status, 'ignored');
+  assert.equal(subOlder.subscription.status, 'INACTIVE');
+});
+

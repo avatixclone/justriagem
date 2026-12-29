@@ -56,5 +56,17 @@ service cloud.firestore {
     match /passwordResets/{resetId} {
       allow read, write: if false;
     }
+
+    match /integrationSettings/{settingId} {
+      allow read, write: if false;
+    }
+
+    match /webhookEvents/{eventDocId} {
+      allow read, write: if false;
+    }
+
+    match /subscriptions/{subscriptionId} {
+      allow read, write: if false;
+    }
   }
 }

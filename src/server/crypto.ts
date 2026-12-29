@@ -65,3 +65,51 @@ export function isEncryptedBlob(value: unknown): value is EncryptedBlob {
     typeof v.cipherText === 'string'
   );
 }
+
+export interface IntegrationEncryptionKeyInfo {
+  key: Buffer;
+  isExternal: boolean;
+  source: 'AVATIX_PAY_ENCRYPTION_KEY' | 'DATA_ENCRYPTION_KEY' | 'ephemeral';
+}
+
+export function resolveIntegrationEncryptionKey(): IntegrationEncryptionKeyInfo {
+  const dedicated = process.env.AVATIX_PAY_ENCRYPTION_KEY?.trim();
+  if (dedicated) {
+    return {
+      key: crypto.createHash('sha256').update(dedicated).digest(),
+      isExternal: true,
+      source: 'AVATIX_PAY_ENCRYPTION_KEY',
+    };
+  }
+  const shared = process.env.DATA_ENCRYPTION_KEY?.trim();
+  if (shared) {
+    return {
+      key: crypto.createHash('sha256').update(shared).digest(),
+      isExternal: true,
+      source: 'DATA_ENCRYPTION_KEY',
+    };
+  }
+  return {
+    key: resolveEncryptionKey(),
+    isExternal: false,
+    source: 'ephemeral',
+  };
+}
+
+export function maskSecret(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (trimmed.length <= 4) return '••••';
+  return `••••••••${trimmed.slice(-4)}`;
+}
+
+export function sanitizeSecretError(message: string, secrets: Array<string | null | undefined>): string {
+  let safe = message;
+  for (const s of secrets) {
+    if (s && s.trim().length >= 4) {
+      safe = safe.split(s.trim()).join('[OCULTO]');
+    }
+  }
+  return safe;
+}

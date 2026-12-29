@@ -6,6 +6,7 @@ import {
   Download,
   History,
   LogOut,
+  PlugZap,
   RefreshCw,
   Search,
   Shield,
@@ -20,6 +21,7 @@ import type {
   PurchaseOrder,
 } from '../types';
 import { formatCurrencyBRL } from '../utils/pix';
+import { AdminIntegrationsView } from './AdminIntegrationsView';
 import { JusTriagemLogo } from './JusTriagemLogo';
 
 interface AdminDashboardProps {
@@ -48,6 +50,7 @@ export function AdminDashboard({ token, adminUser, onLogout }: AdminDashboardPro
   const [error, setError] = useState<string | null>(null);
   const [syncText, setSyncText] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  const [activeSection, setActiveSection] = useState<'overview' | 'integrations'>('overview');
 
   // Status update modal
   const [targetOffice, setTargetOffice] = useState<AdminOfficeMetadata | null>(null);
@@ -223,6 +226,40 @@ export function AdminDashboard({ token, adminUser, onLogout }: AdminDashboardPro
       </header>
 
       <main className="max-w-6xl mx-auto px-4 sm:px-6 py-6 space-y-6">
+        {/* Admin Navigation Tabs */}
+        <nav
+          aria-label="Seções administrativas"
+          className="flex items-center gap-1 border-b border-slate-200 overflow-x-auto"
+        >
+          <button
+            type="button"
+            onClick={() => setActiveSection('overview')}
+            className={`px-4 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap transition-colors ${
+              activeSection === 'overview'
+                ? 'border-[#162947] text-[#162947]'
+                : 'border-transparent text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Visão geral
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSection('integrations')}
+            className={`px-4 py-2.5 text-xs font-semibold border-b-2 whitespace-nowrap inline-flex items-center gap-1.5 transition-colors ${
+              activeSection === 'integrations'
+                ? 'border-[#162947] text-[#162947]'
+                : 'border-transparent text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <PlugZap className="w-3.5 h-3.5" />
+            <span>Integrações · Asaas / Avatix Pay</span>
+          </button>
+        </nav>
+
+        {activeSection === 'integrations' ? (
+          <AdminIntegrationsView token={token} />
+        ) : (
+          <>
         <div className="p-3.5 rounded-xl bg-white border border-slate-200 text-xs text-slate-700 flex items-center gap-2.5">
           <Shield className="w-4 h-4 text-[#162947] shrink-0" />
           <span>
@@ -426,8 +463,16 @@ export function AdminDashboard({ token, adminUser, onLogout }: AdminDashboardPro
                         </div>
                         <div className="text-slate-500">
                           {ord.ownerEmail} ·{' '}
-                          {ord.status === 'pago' ? `Recibo ${ord.receiptCode}` : ord.status}
+                          {ord.status === 'pago' ? `Recibo ${ord.receiptCode}` : ord.billingLifecycleState || ord.status}
                         </div>
+                        {(ord.externalReference || ord.environment) && (
+                          <div className="text-[11px] font-mono-tabular text-slate-400">
+                            {ord.externalReference || ord.id}
+                            {ord.environment
+                              ? ` · ${ord.environment === 'production' ? 'Produção' : 'Sandbox'}`
+                              : ''}
+                          </div>
+                        )}
                       </div>
                       <div className="text-right font-mono-tabular">
                         <div className="font-bold text-slate-900">
@@ -516,6 +561,8 @@ export function AdminDashboard({ token, adminUser, onLogout }: AdminDashboardPro
             </div>
           )}
         </section>
+          </>
+        )}
       </main>
 
       {/* Manual Status Justification Modal */}
