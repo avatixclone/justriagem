@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React from 'react';
 import {
   ArrowRight,
   CalendarClock,
@@ -7,7 +7,6 @@ import {
   Lock,
   QrCode,
   ShieldCheck,
-  X,
 } from 'lucide-react';
 import { JusTriagemLogo } from './JusTriagemLogo';
 
@@ -16,9 +15,8 @@ interface LandingPageProps {
   onStartPurchase: () => void;
   onGoToLogin: () => void;
   onQuickSandboxDemo: () => void;
+  onNavigate?: (path: string) => void;
 }
-
-type LegalModalDoc = 'termos' | 'privacidade' | 'reembolso' | null;
 
 const FAQ_ITEMS = [
   {
@@ -48,8 +46,15 @@ export function LandingPage({
   onStartPurchase,
   onGoToLogin,
   onQuickSandboxDemo,
+  onNavigate,
 }: LandingPageProps) {
-  const [legalModal, setLegalModal] = useState<LegalModalDoc>(null);
+  const handleLegalClick = (path: string) => (e: React.MouseEvent<HTMLAnchorElement>) => {
+    if (!onNavigate || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+      return;
+    }
+    e.preventDefault();
+    onNavigate(path);
+  };
 
   return (
     <div className="min-h-screen bg-[#F7F8FA] text-slate-900 flex flex-col">
@@ -283,27 +288,27 @@ export function LandingPage({
             </div>
 
             <div className="flex flex-wrap items-center gap-4 text-xs">
-              <button
-                type="button"
-                onClick={() => setLegalModal('termos')}
+              <a
+                href="/termos"
+                onClick={handleLegalClick('/termos')}
                 className="hover:text-white underline"
               >
                 Termos de Uso
-              </button>
-              <button
-                type="button"
-                onClick={() => setLegalModal('privacidade')}
+              </a>
+              <a
+                href="/privacidade"
+                onClick={handleLegalClick('/privacidade')}
                 className="hover:text-white underline"
               >
                 Política de Privacidade
-              </button>
-              <button
-                type="button"
-                onClick={() => setLegalModal('reembolso')}
+              </a>
+              <a
+                href="/termos#reembolso"
+                onClick={handleLegalClick('/termos#reembolso')}
                 className="hover:text-white underline"
               >
                 Política de Reembolso
-              </button>
+              </a>
             </div>
           </div>
 
@@ -314,94 +319,6 @@ export function LandingPage({
           </div>
         </div>
       </footer>
-
-      {legalModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-4">
-          <div className="w-full max-w-lg bg-white text-slate-900 border border-slate-200 rounded-2xl p-6 space-y-4 max-h-[85vh] overflow-y-auto">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-base font-bold text-slate-900">
-                {legalModal === 'termos'
-                  ? 'Termos de Uso — JusTriagem (AVATIX)'
-                  : legalModal === 'privacidade'
-                    ? 'Política de Privacidade e LGPD'
-                    : 'Política de Reembolso (Compra Única)'}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setLegalModal(null)}
-                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
-                aria-label="Fechar"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {legalModal === 'termos' && (
-              <div className="text-xs text-slate-700 space-y-2.5 leading-relaxed">
-                <p>
-                  1. O JusTriagem disponibiliza ferramentas de triagem inicial, organização de relatos,
-                  controle manual de prazos e geração de propostas de honorários via Pix para
-                  advogados e escritórios de até 5 usuários.
-                </p>
-                <p>
-                  2. A IA utilizada apoia a transcrição e estruturação preliminar do relato, sem
-                  caráter opinativo e sem cálculo ou confirmação de prazos processuais. A revisão e
-                  conferência jurídica competem exclusivamente ao profissional habilitado na OAB.
-                </p>
-                <p>
-                  3. O plano de demonstração gratuita inclui 1 atendimento completo. A licença
-                  definitiva custa R$ 400,00 em pagamento único para o escritório cadastrado.
-                </p>
-              </div>
-            )}
-
-            {legalModal === 'privacidade' && (
-              <div className="text-xs text-slate-700 space-y-2.5 leading-relaxed">
-                <p>
-                  1. Cada escritório possui isolamento completo dos seus atendimentos, prazos,
-                  propostas e registros de acesso. Relatos e transcrições são armazenados cifrados em
-                  repouso.
-                </p>
-                <p>
-                  2. A administração da plataforma (AVATIX) acompanha apenas metadados cadastrais e
-                  de faturamento, sem acesso ao conteúdo dos relatos ou documentos dos clientes do
-                  escritório.
-                </p>
-                <p>
-                  3. O titular do escritório pode exportar (JSON/PDF) e excluir definitivamente os
-                  dados de seus clientes a qualquer momento em conformidade com a Lei nº 13.709/2018
-                  (LGPD). Dúvidas: comercial@avatix.com.br.
-                </p>
-              </div>
-            )}
-
-            {legalModal === 'reembolso' && (
-              <div className="text-xs text-slate-700 space-y-2.5 leading-relaxed">
-                <p>
-                  1. A licença definitiva do JusTriagem (R$ 400,00 em pagamento único) conta com
-                  direito de arrependimento e reembolso integral em até 7 (sete) dias corridos após
-                  a confirmação do pagamento, conforme o art. 49 do Código de Defesa do Consumidor.
-                </p>
-                <p>
-                  2. Para solicitar cancelamento ou estorno dentro do prazo, envie um e-mail para{' '}
-                  <strong>comercial@avatix.com.br</strong> informando o e-mail do escritório e o
-                  código do recibo.
-                </p>
-              </div>
-            )}
-
-            <div className="flex justify-end pt-2">
-              <button
-                type="button"
-                onClick={() => setLegalModal(null)}
-                className="min-h-[42px] px-4 py-2 bg-[#162947] text-white text-xs font-semibold rounded-xl"
-              >
-                Fechar
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

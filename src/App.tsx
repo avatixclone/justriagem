@@ -34,7 +34,15 @@ import { CaseDetailWorkspace } from './components/CaseDetailWorkspace';
 import { DeadlinesView } from './components/DeadlinesView';
 import { FeesView } from './components/FeesView';
 import { SecurityComplianceView } from './components/SecurityComplianceView';
+import { LegalPageView, type LegalPageSlug } from './components/LegalPageView';
 import { signOutFirebaseClient, testConnection } from './lib/firebaseClient';
+
+function resolveLegalPageFromPath(pathname: string): LegalPageSlug | null {
+  const clean = pathname.replace(/\/+$/, '').toLowerCase();
+  if (clean === '/privacidade') return 'privacidade';
+  if (clean === '/termos') return 'termos';
+  return null;
+}
 
 type ActiveTab = 'triagem' | 'prazos' | 'honorarios' | 'seguranca';
 
@@ -63,8 +71,38 @@ async function fetchWithRetry(
 }
 
 export default function App() {
+  const [legalPage, setLegalPage] = useState<LegalPageSlug | null>(() =>
+    typeof window !== 'undefined' ? resolveLegalPageFromPath(window.location.pathname) : null
+  );
   const [session, setSession] = useState<AuthSessionResponse | null>(null);
   const [unauthView, setUnauthView] = useState<'landing' | InitialAuthScreenMode>('landing');
+
+  const navigateToPath = useCallback((path: string) => {
+    if (window.location.pathname + window.location.hash !== path) {
+      window.history.pushState({}, '', path);
+    }
+    const [pathnameOnly, hashPart] = path.split('#');
+    const resolved = resolveLegalPageFromPath(pathnameOnly || '/');
+    setLegalPage(resolved);
+    if (!resolved) {
+      setUnauthView('landing');
+    }
+    if (hashPart) {
+      window.requestAnimationFrame(() => {
+        document.getElementById(hashPart)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+    } else {
+      window.scrollTo({ top: 0 });
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setLegalPage(resolveLegalPageFromPath(window.location.pathname));
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('triagem');
   const [showNewIntake, setShowNewIntake] = useState(false);
@@ -246,6 +284,11 @@ export default function App() {
     setShowNewIntake(true);
   };
 
+  // Public standalone legal pages — always accessible without login (direct URL & F5)
+  if (legalPage) {
+    return <LegalPageView page={legalPage} onNavigate={navigateToPath} />;
+  }
+
   // Unauthenticated routes: Sales Landing Page or AuthGate
   if (!session) {
     if (unauthView === 'landing') {
@@ -255,6 +298,7 @@ export default function App() {
           onStartPurchase={() => setUnauthView('register-purchase')}
           onGoToLogin={() => setUnauthView('login')}
           onQuickSandboxDemo={handleQuickSandboxDemo}
+          onNavigate={navigateToPath}
         />
       );
     }

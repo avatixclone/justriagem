@@ -2,6 +2,7 @@ import 'dotenv/config';
 import crypto from 'crypto';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
+import fs from 'fs';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import {
@@ -1575,9 +1576,55 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
+    const indexHtmlPath = path.join(distPath, 'index.html');
+    const baseIndexHtml = fs.readFileSync(indexHtmlPath, 'utf8');
+
+    const renderLegalHtml = (params: {
+      title: string;
+      description: string;
+      noscriptHtml: string;
+    }) =>
+      baseIndexHtml
+        .replace(/<title>[\s\S]*?<\/title>/, `<title>${params.title}</title>`)
+        .replace(
+          /<meta\s+name="description"\s+content="[^"]*"\s*\/>/,
+          `<meta name="description" content="${params.description}" />`
+        )
+        .replace(
+          /<meta\s+property="og:title"\s+content="[^"]*"\s*\/>/,
+          `<meta property="og:title" content="${params.title}" />`
+        )
+        .replace(
+          /<meta\s+property="og:description"\s+content="[^"]*"\s*\/>/,
+          `<meta property="og:description" content="${params.description}" />`
+        )
+        .replace('<div id="root"></div>', `<div id="root"></div>${params.noscriptHtml}`);
+
+    const privacyHtml = renderLegalHtml({
+      title: 'Política de Privacidade — JusTriagem',
+      description:
+        'Política de Privacidade e LGPD do JusTriagem (AVATIX). Dados coletados via Google Sign-In, relatos do escritório, pagamento Asaas, criptografia AES-256-GCM e direitos do titular.',
+      noscriptHtml:
+        '<noscript><main><h1>Política de Privacidade e Proteção de Dados (LGPD) — JusTriagem</h1><p>Controlador: AVATIX (comercial@avatix.com.br). Vigência: 28/12/2026.</p><p>Coletamos dados de login Google, dados do escritório e equipe, relatos/documentos inseridos pelo escritório e dados de cobrança Asaas. Relatos são criptografados com AES-256-GCM e isolados por escritório (officeId). Serviços utilizados: Google/Firebase (Firestore southamerica-east1), Asaas e IA no servidor (Gemini). Direitos LGPD, exportação e exclusão: comercial@avatix.com.br.</p><p><a href="/">Voltar ao início</a> · <a href="/termos">Termos de Uso</a></p></main></noscript>',
+    });
+
+    const termsHtml = renderLegalHtml({
+      title: 'Termos de Uso — JusTriagem',
+      description:
+        'Termos de Uso do JusTriagem (AVATIX). Demonstração gratuita de 1 atendimento, licença definitiva R$ 400 pagamento único sem mensalidade, reembolso legal e revisão obrigatória pelo advogado.',
+      noscriptHtml:
+        '<noscript><main><h1>Termos de Uso — JusTriagem (AVATIX)</h1><p>Responsável: AVATIX (comercial@avatix.com.br). Vigência: 28/12/2026.</p><p>Serviço de triagem jurídica para escritórios de 1 a 5 pessoas. Demonstração gratuita com 1 atendimento; licença definitiva por pagamento único de R$ 400,00 sem mensalidade via Asaas. Reembolso integral em até 7 dias corridos (art. 49 do CDC). A revisão do advogado é obrigatória; a IA nunca calcula prazos processuais nem substitui o advogado.</p><p><a href="/">Voltar ao início</a> · <a href="/privacidade">Política de Privacidade</a></p></main></noscript>',
+    });
+
     app.use(express.static(distPath));
+    app.get(['/privacidade', '/privacidade/'], (_req, res) => {
+      res.type('html').send(privacyHtml);
+    });
+    app.get(['/termos', '/termos/'], (_req, res) => {
+      res.type('html').send(termsHtml);
+    });
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+      res.sendFile(indexHtmlPath);
     });
   }
 
