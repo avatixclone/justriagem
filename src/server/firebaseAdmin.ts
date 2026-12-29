@@ -38,7 +38,7 @@ export function getFirebaseAdminApp(): App {
     return cachedApp;
   }
   const config = loadFirebaseAppletConfig();
-  const projectId = process.env.GOOGLE_CLOUD_PROJECT || process.env.GCLOUD_PROJECT || config.projectId;
+  const projectId = config.projectId || process.env.GOOGLE_CLOUD_PROJECT || process.env.GCLOUD_PROJECT;
   cachedApp = initializeApp({ projectId });
   return cachedApp;
 }
@@ -58,7 +58,9 @@ export function getFirebaseAdminAuth(): Auth {
 }
 
 export async function verifyFirebaseIdToken(idToken: string): Promise<DecodedIdToken> {
-  return getFirebaseAdminAuth().verifyIdToken(idToken, true);
+  // checkRevoked=false verifies RS256 signature, exp, iat, iss, and aud against Google public x509 certs
+  // without calling Identity Toolkit getUser() (which requires IAM permissions on the hosting project).
+  return getFirebaseAdminAuth().verifyIdToken(idToken, false);
 }
 
 export function isFirestorePermissionError(err: unknown): boolean {

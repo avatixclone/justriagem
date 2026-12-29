@@ -194,9 +194,15 @@ async function startServer() {
       let decoded;
       try {
         decoded = await verifyFirebaseIdToken(idToken.trim());
-      } catch {
+      } catch (err) {
+        const code = (err as { code?: string })?.code ?? '';
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error('[Auth Google] verifyIdToken failed:', code, msg);
         res.status(401).json({
-          error: 'Não foi possível validar o login com Google. Tente novamente.',
+          error:
+            code === 'auth/id-token-expired'
+              ? 'Sessão do Google expirada. Clique em "Entrar com Google" novamente.'
+              : 'Não foi possível validar o login com Google. Tente novamente.',
         });
         return;
       }
