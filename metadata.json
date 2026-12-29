@@ -1,0 +1,10 @@
+{
+  "name": "JusTriagem",
+  "description": "MVP responsivo para advogados autônomos e pequenos escritórios transformarem relatos desorganizados em ficha de atendimento revisada, agenda de prazos confirmados e cobrança via Pix.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
